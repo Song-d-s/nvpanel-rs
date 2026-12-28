@@ -1,7 +1,84 @@
-/target
-.ref/
+# Rust build, cache, backups e perfis
+# Nota: Cargo.lock permanece rastreado intencionalmente (workspace de binarios).
+/target/
+**/target/
 **/*.rs.bk
-*.swp
+*.profraw
+*.profdata
+*.dmp
+vgcore.*
+flamegraph.svg
+perf.data
+perf.data.old
+core
+core.*
+
+# C / FFI / bindgen
+compile_commands.json
+.cache/
+*.o
+*.so
+*.a
+*.out
+
+# Empacotamento Arch / makepkg
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+*.pkg.tar.xz
+*.pkg.tar.xz.sig
+*.pkg.tar.gz
+*.src.tar.gz
+/pkg/
+/dist/
 packaging/arch/pkg/
-packaging/arch/*.pkg.tar.zst
+packaging/arch/src/
+aur/**/pkg/
+aur/**/src/
+
+# Logs, temporarios e backups
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+
+# Screenshots de teste de UI e pastas temporarias locais
 .tmp-verify/
+.tmp*/
+screenshots/
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+
+# Referencias locais nao versionadas
+.ref/
+
+# Contexto local de agentes, editores e variaveis de ambiente (mantendo configs compartilhadas em .vscode)
+.planning/
+.gemini/
+.claude/
+.cursor/
+.codex/
+.antigravity/
+.agents/cache/
+.agents/tmp/
+*.agent.log
+.github/modernize/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+*.code-workspace
+.zed/
+.env
+.env.local
+.env.*.local
+
+# Arquivos de sistema operacional
+.DS_Store
+Thumbs.db
