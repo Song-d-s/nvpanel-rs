@@ -1,0 +1,14 @@
+language: pt-BR
+reviews:
+  high_level_summary: true
+  collapse_walkthrough: false
+  path_filters:
+    - "!Cargo.lock"
+    - "!headers/**"
+    - "!.planning/**"
+    - "!.ref/**"
+    - "!.tmp-verify/**"
+    - "!.github/modernize/**"
+    - "!**/target/**"
+    - "!**/*.pkg.tar.zst"
+    - "!**/*.log"
