@@ -4,7 +4,8 @@
 use crate::state::Message;
 use crate::theme;
 use crate::widgets::{
-    clamp_finite_text_pos, estimate_mono_text_width, inner_plot_rect, map_to_plot, unmap_from_plot,
+    clamp_finite_text_pos, draw_canvas_text, estimate_mono_text_width, inner_plot_rect,
+    map_to_plot, unmap_from_plot,
 };
 use iced::alignment;
 use iced::event;
@@ -264,16 +265,19 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                         plot.y + 2.0,
                         plot.y + plot.height - theme::TEXT_MICRO - 2.0,
                     );
-                    frame.fill_text(Text {
-                        content: label,
-                        position: label_pos,
-                        color: theme::TEXT_SECONDARY,
-                        size: Pixels(theme::TEXT_MICRO),
-                        font: theme::font_mono(),
-                        horizontal_alignment: alignment::Horizontal::Left,
-                        vertical_alignment: alignment::Vertical::Top,
-                        ..Text::default()
-                    });
+                    draw_canvas_text(
+                        frame,
+                        Text {
+                            content: label,
+                            position: label_pos,
+                            color: theme::TEXT_SECONDARY,
+                            size: Pixels(theme::TEXT_MICRO),
+                            font: theme::font_mono(),
+                            horizontal_alignment: alignment::Horizontal::Left,
+                            vertical_alignment: alignment::Vertical::Top,
+                            ..Text::default()
+                        },
+                    );
                 }
             }
 
@@ -339,16 +343,19 @@ fn draw_fan_grid(frame: &mut Frame, plot: Rectangle, bounds: Size) {
             0.0,
             max_tick_y,
         );
-        frame.fill_text(Text {
-            content: y_label,
-            position: y_pos,
-            color: theme::TEXT_MUTED,
-            size: Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Left,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        });
+        draw_canvas_text(
+            frame,
+            Text {
+                content: y_label,
+                position: y_pos,
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_MICRO),
+                font: theme::font_mono(),
+                horizontal_alignment: alignment::Horizontal::Left,
+                vertical_alignment: alignment::Vertical::Top,
+                ..Text::default()
+            },
+        );
 
         let deg = 20.0 + t * 80.0;
         let x = plot.x + plot.width * t;
@@ -368,16 +375,19 @@ fn draw_fan_grid(frame: &mut Frame, plot: Rectangle, bounds: Size) {
             0.0,
             max_tick_y,
         );
-        frame.fill_text(Text {
-            content: x_label,
-            position: x_pos,
-            color: theme::TEXT_MUTED,
-            size: Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Left,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        });
+        draw_canvas_text(
+            frame,
+            Text {
+                content: x_label,
+                position: x_pos,
+                color: theme::TEXT_MUTED,
+                size: Pixels(theme::TEXT_MICRO),
+                font: theme::font_mono(),
+                horizontal_alignment: alignment::Horizontal::Left,
+                vertical_alignment: alignment::Vertical::Top,
+                ..Text::default()
+            },
+        );
     }
 }
 

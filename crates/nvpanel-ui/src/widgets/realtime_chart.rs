@@ -2,7 +2,7 @@
 
 use crate::state::Message;
 use crate::theme;
-use crate::widgets::{inner_plot_rect, map_to_plot};
+use crate::widgets::{draw_canvas_text, inner_plot_rect, map_to_plot};
 use iced::alignment;
 use iced::mouse;
 use iced::widget::canvas::{self, Geometry, LineDash, Path, Stroke, Text};
@@ -136,16 +136,19 @@ impl canvas::Program<Message> for RealtimeLineChart<'_> {
                 // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
                 let label_x = (plot.x - 44.0).clamp(2.0, max_x.max(2.0));
                 let label_y = (y - theme::TEXT_MICRO * 0.6).clamp(0.0, max_tick_y);
-                frame.fill_text(Text {
-                    content: format!("{val:.0}{}", self.unit),
-                    position: Point::new(label_x, label_y),
-                    color: theme::TEXT_MUTED,
-                    size: Pixels(theme::TEXT_MICRO),
-                    font: theme::font_mono(),
-                    horizontal_alignment: alignment::Horizontal::Left,
-                    vertical_alignment: alignment::Vertical::Top,
-                    ..Text::default()
-                });
+                draw_canvas_text(
+                    frame,
+                    Text {
+                        content: format!("{val:.0}{}", self.unit),
+                        position: Point::new(label_x, label_y),
+                        color: theme::TEXT_MUTED,
+                        size: Pixels(theme::TEXT_MICRO),
+                        font: theme::font_mono(),
+                        horizontal_alignment: alignment::Horizontal::Left,
+                        vertical_alignment: alignment::Vertical::Top,
+                        ..Text::default()
+                    },
+                );
             }
 
             if data.points.len() >= 2 {
@@ -210,16 +213,19 @@ impl canvas::Program<Message> for RealtimeLineChart<'_> {
                 let msg_min_y = plot.y + 4.0;
                 let msg_y = (plot.y + (plot.height - theme::TEXT_LABEL) * 0.5)
                     .clamp(msg_min_y, max_msg_y.max(msg_min_y));
-                frame.fill_text(Text {
-                    content: String::from("Aguardando amostras de telemetria..."),
-                    position: Point::new(msg_x, msg_y),
-                    color: theme::TEXT_MUTED,
-                    size: Pixels(theme::TEXT_LABEL),
-                    font: theme::font_ui(),
-                    horizontal_alignment: alignment::Horizontal::Left,
-                    vertical_alignment: alignment::Vertical::Top,
-                    ..Text::default()
-                });
+                draw_canvas_text(
+                    frame,
+                    Text {
+                        content: String::from("Aguardando amostras de telemetria..."),
+                        position: Point::new(msg_x, msg_y),
+                        color: theme::TEXT_MUTED,
+                        size: Pixels(theme::TEXT_LABEL),
+                        font: theme::font_ui(),
+                        horizontal_alignment: alignment::Horizontal::Left,
+                        vertical_alignment: alignment::Vertical::Top,
+                        ..Text::default()
+                    },
+                );
             }
 
             let border = Path::rectangle(plot.position(), plot.size());

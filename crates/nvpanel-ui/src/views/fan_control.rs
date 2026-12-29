@@ -176,7 +176,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     ],
                     slider(
                         2.0..=8.0,
-                        f32::from(app.staged.tuning.fan_curve.hysteresis_c),
+                        f32::from(app.staged.tuning.fan_curve.hysteresis_c.clamp(2, 8)),
                         |v| Message::FanHysteresisChanged(v.round() as u8),
                     )
                     .step(1.0_f32)
