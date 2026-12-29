@@ -146,6 +146,14 @@ pub struct NvPanelApp {
 impl NvPanelApp {
     pub fn new() -> (Self, Task<Message>) {
         let mut app = Self::new_headless();
+        if let Some(screen) = std::env::var("NVPANEL_START_SCREEN")
+            .ok()
+            .as_deref()
+            .and_then(parse_start_screen)
+        {
+            app.active_screen = screen;
+            app.expanded_categories.insert(screen.category());
+        }
         let tasks = Task::batch([
             app.fetch_daemon_snapshot_task(),
             app.fetch_kde_snapshot_task(),
@@ -318,6 +326,22 @@ impl NvPanelApp {
         let t = self.telemetry.as_ref()?;
         (t.temp_min_limit_c > 0 && t.temp_max_limit_c > t.temp_min_limit_c)
             .then_some((t.temp_min_limit_c, t.temp_max_limit_c))
+    }
+}
+
+pub(crate) fn parse_start_screen(raw: &str) -> Option<Screen> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "overview" => Some(Screen::Overview),
+        "realtime" => Some(Screen::Realtime),
+        "clocks" | "clocks_power" => Some(Screen::ClocksPower),
+        "vf" | "vf_curve" => Some(Screen::VfCurve),
+        "fan" | "fan_control" => Some(Screen::FanControl),
+        "resolution" => Some(Screen::Resolution),
+        "color" | "desktop_color" => Some(Screen::DesktopColor),
+        "3d" | "manage_3d" => Some(Screen::Manage3d),
+        "profiles" | "app_profiles" => Some(Screen::AppProfiles),
+        "logs" | "daemon_logs" => Some(Screen::DaemonLogs),
+        _ => None,
     }
 }
 
@@ -3460,5 +3484,180 @@ mod tests {
             clean_app.forced_snapshot_generation,
             Some(clean_app.apply_generation)
         );
+    }
+
+    #[test]
+    fn m1a_display_apply_failure_reverts_staged_mode_and_keeps_error_visible() {
+        let mut app = sample_app_with_data();
+        app.active_screen = Screen::Resolution;
+        app.applied.display.selected_mode_id = String::from("2");
+        app.staged.display.selected_mode_id = String::from("30");
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_in_flight);
+
+        if let Some(ref progress) = app.pending_apply_progress {
+            let mut guard = progress.lock().unwrap();
+            guard.recorded = true;
+            guard.display_failed = true;
+        }
+
+        let err_msg = String::from("KWin rejeitou modo '30' (1280x1080@179.801 Hz, custom)");
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err((err_msg.clone(), false)),
+        ));
+
+        assert!(!app.apply_in_flight);
+        assert_eq!(app.applied.display.selected_mode_id, "2");
+        assert_eq!(
+            app.staged.display.selected_mode_id, "2",
+            "staged.display deve voltar para o modo aplicado quando ApplyMode falhar"
+        );
+        assert!(
+            compute_diff(&app.applied, &app.staged).is_empty(),
+            "nao pode restar pendencia travada apos rejeicao de ApplyMode"
+        );
+        assert!(!app.failed_domains.contains(&ChangeDomain::Display));
+        assert_eq!(app.last_apply_error.as_deref(), Some(err_msg.as_str()));
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.level == ToastLevel::Error && t.message.contains("30")));
+
+        // Se o usuario selecionou outro modo enquanto o ApplyMode anterior estava em voo,
+        // a selecao mais recente deve ser preservada.
+        app.staged.display.selected_mode_id = String::from("30");
+        let _ = app.update(Message::ApplyStagedChanges);
+        let _ = app.update(Message::SelectMode(String::from("3")));
+        if let Some(ref progress) = app.pending_apply_progress {
+            let mut guard = progress.lock().unwrap();
+            guard.recorded = true;
+            guard.display_failed = true;
+        }
+        let _ = app.update(Message::BatchApplyFinished(epoch, Err((err_msg, false))));
+        assert_eq!(app.staged.display.selected_mode_id, "3");
+    }
+
+    #[test]
+    fn m1a_tuning_failure_before_apply_mode_preserves_staged_display_mode() {
+        let mut app = sample_app_with_data();
+        app.applied.display.selected_mode_id = String::from("2");
+        app.staged.display.selected_mode_id = String::from("3");
+        app.staged.tuning.core_offset_mhz = 100;
+
+        let epoch = app.daemon_epoch;
+        let _ = app.update(Message::ApplyStagedChanges);
+        assert!(app.apply_in_flight);
+
+        if let Some(ref progress) = app.pending_apply_progress {
+            let mut guard = progress.lock().unwrap();
+            guard.recorded = true;
+            // ApplyProfile falhou antes de ApplyMode rodar -> display_failed permanece false.
+        }
+
+        let _ = app.update(Message::BatchApplyFinished(
+            epoch,
+            Err((String::from("Polkit negado"), false)),
+        ));
+        assert_eq!(
+            app.staged.display.selected_mode_id, "3",
+            "falha anterior em Tuning nao deve descartar selecao de modo de video"
+        );
+    }
+
+    #[test]
+    fn m1a_kde_snapshot_clears_staged_mode_when_removed_custom_mode_disappears() {
+        let mut app = sample_app_with_data();
+        app.applied.display.selected_mode_id = String::from("1");
+        app.staged.display.selected_mode_id = String::from("30");
+        app.failed_domains.insert(ChangeDomain::Display);
+
+        let snap = crate::ipc::KdeSnapshot {
+            diagnostics: app.kde_diagnostics.clone().unwrap(),
+            outputs: app.outputs.clone(),
+            pending_change: PendingDisplayChange::none(),
+        };
+        let _ = app.update(Message::KdeSnapshotLoaded(app.kde_epoch, Ok(snap)));
+
+        let expected_mode = app.outputs[0].current_mode_id.clone();
+        assert_eq!(
+            app.staged.display.selected_mode_id, expected_mode,
+            "modo customizado removido nao pode permanecer preso em staged.display"
+        );
+        assert!(!app.failed_domains.contains(&ChangeDomain::Display));
+    }
+
+    #[test]
+    fn m1a_add_custom_mode_blocks_out_of_edid_range_before_ipc() {
+        let mut app = sample_app_with_data();
+        app.selected_edid_limits = Some(EdidLimitsUi {
+            min_v_hz: 48,
+            max_v_hz: 180,
+            min_h_khz: 200,
+            max_h_khz: 200,
+            max_pclk_mhz: 600,
+        });
+        app.custom_mode_form.width = String::from("1280");
+        app.custom_mode_form.height = String::from("1080");
+        app.custom_mode_form.refresh_hz = String::from("179");
+        app.custom_mode_form.timing = TimingChoice::Reduced;
+
+        let _ = app.update(Message::AddCustomMode);
+        assert!(
+            !app.busy_action,
+            "AddCustomMode fora do limite EDID deve bloquear antes de disparar IPC"
+        );
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.level == ToastLevel::Error && t.message.contains("AVISO EDID")));
+    }
+
+    #[test]
+    fn m1a_custom_mode_removed_resets_staged_when_pointing_to_custom_mode() {
+        let mut app = sample_app_with_data();
+        app.outputs[0].modes.push(DisplayModeInfo {
+            id: String::from("30"),
+            width: 1280,
+            height: 1080,
+            refresh_mhz: 179_801,
+            is_current: false,
+            is_preferred: false,
+            is_custom: true,
+        });
+        app.applied.display.selected_mode_id = String::from("1");
+        app.staged.display.selected_mode_id = String::from("30");
+        app.busy_action = true;
+
+        let _ = app.update(Message::CustomModeRemoved(Ok(())));
+        assert!(!app.busy_action);
+        assert_eq!(
+            app.staged.display.selected_mode_id, "1",
+            "remover modo customizado deve limpar selecao staged de modo custom para evitar ID deslocado"
+        );
+    }
+
+    #[test]
+    fn parse_start_screen_supports_known_aliases_and_ignores_unknown() {
+        assert_eq!(parse_start_screen("realtime"), Some(Screen::Realtime));
+        assert_eq!(parse_start_screen(" VF "), Some(Screen::VfCurve));
+        assert_eq!(parse_start_screen("vf_curve"), Some(Screen::VfCurve));
+        assert_eq!(parse_start_screen("fan"), Some(Screen::FanControl));
+        assert_eq!(parse_start_screen("fan_control"), Some(Screen::FanControl));
+        assert_eq!(parse_start_screen("resolution"), Some(Screen::Resolution));
+        assert_eq!(parse_start_screen("color"), Some(Screen::DesktopColor));
+        assert_eq!(
+            parse_start_screen("desktop_color"),
+            Some(Screen::DesktopColor)
+        );
+        assert_eq!(parse_start_screen("overview"), Some(Screen::Overview));
+        assert_eq!(parse_start_screen("clocks"), Some(Screen::ClocksPower));
+        assert_eq!(parse_start_screen("3d"), Some(Screen::Manage3d));
+        assert_eq!(parse_start_screen("profiles"), Some(Screen::AppProfiles));
+        assert_eq!(parse_start_screen("logs"), Some(Screen::DaemonLogs));
+        assert_eq!(parse_start_screen(""), None);
+        assert_eq!(parse_start_screen("invalida"), None);
     }
 }

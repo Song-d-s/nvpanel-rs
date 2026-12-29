@@ -2,6 +2,7 @@
 
 use crate::state::Message;
 use crate::theme;
+use crate::widgets::canvas_frame_size_for_bounds;
 use iced::mouse;
 use iced::widget::canvas::{self, Geometry, Path, Stroke};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
@@ -46,95 +47,97 @@ impl canvas::Program<Message> for ColorPreviewCanvas<'_> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
-            let w = bounds.width;
-            let h = bounds.height;
-            let split_y = h * 0.62;
-            let xf = |c: Color| apply_color_preview_rgb(c, self.vibrance, &self.calibration);
+        let geom = self
+            .cache
+            .draw(renderer, canvas_frame_size_for_bounds(bounds), |frame| {
+                let w = bounds.width;
+                let h = bounds.height;
+                let split_y = h * 0.62;
+                let xf = |c: Color| apply_color_preview_rgb(c, self.vibrance, &self.calibration);
 
-            // Paisagem geometrica flat reagindo em tempo real (sem gradientes)
-            let sky_bands = [
-                Color::from_rgb(0.14, 0.24, 0.42),
-                Color::from_rgb(0.20, 0.34, 0.56),
-                Color::from_rgb(0.32, 0.48, 0.68),
-                Color::from_rgb(0.56, 0.52, 0.46),
-            ];
-            let band_h = split_y / sky_bands.len() as f32;
-            for (i, &c) in sky_bands.iter().enumerate() {
+                // Paisagem geometrica flat reagindo em tempo real (sem gradientes)
+                let sky_bands = [
+                    Color::from_rgb(0.14, 0.24, 0.42),
+                    Color::from_rgb(0.20, 0.34, 0.56),
+                    Color::from_rgb(0.32, 0.48, 0.68),
+                    Color::from_rgb(0.56, 0.52, 0.46),
+                ];
+                let band_h = split_y / sky_bands.len() as f32;
+                for (i, &c) in sky_bands.iter().enumerate() {
+                    frame.fill(
+                        &Path::rectangle(
+                            Point::new(0.0, i as f32 * band_h),
+                            Size::new(w, band_h + 1.0),
+                        ),
+                        xf(c),
+                    );
+                }
+
                 frame.fill(
-                    &Path::rectangle(
-                        Point::new(0.0, i as f32 * band_h),
-                        Size::new(w, band_h + 1.0),
+                    &Path::circle(
+                        Point::new(w * 0.72, split_y * 0.42),
+                        (split_y * 0.20).min(28.0),
                     ),
-                    xf(c),
+                    xf(Color::from_rgb(0.95, 0.72, 0.28)),
                 );
-            }
 
-            frame.fill(
-                &Path::circle(
-                    Point::new(w * 0.72, split_y * 0.42),
-                    (split_y * 0.20).min(28.0),
-                ),
-                xf(Color::from_rgb(0.95, 0.72, 0.28)),
-            );
+                let far_mtn = Path::new(|b| {
+                    b.move_to(Point::new(0.0, split_y));
+                    b.line_to(Point::new(w * 0.18, split_y * 0.46));
+                    b.line_to(Point::new(w * 0.36, split_y * 0.76));
+                    b.line_to(Point::new(w * 0.58, split_y * 0.38));
+                    b.line_to(Point::new(w * 0.80, split_y * 0.72));
+                    b.line_to(Point::new(w, split_y * 0.50));
+                    b.line_to(Point::new(w, split_y));
+                    b.close();
+                });
+                frame.fill(&far_mtn, xf(Color::from_rgb(0.18, 0.29, 0.38)));
 
-            let far_mtn = Path::new(|b| {
-                b.move_to(Point::new(0.0, split_y));
-                b.line_to(Point::new(w * 0.18, split_y * 0.46));
-                b.line_to(Point::new(w * 0.36, split_y * 0.76));
-                b.line_to(Point::new(w * 0.58, split_y * 0.38));
-                b.line_to(Point::new(w * 0.80, split_y * 0.72));
-                b.line_to(Point::new(w, split_y * 0.50));
-                b.line_to(Point::new(w, split_y));
-                b.close();
-            });
-            frame.fill(&far_mtn, xf(Color::from_rgb(0.18, 0.29, 0.38)));
+                let near_mtn = Path::new(|b| {
+                    b.move_to(Point::new(0.0, split_y));
+                    b.line_to(Point::new(w * 0.14, split_y * 0.68));
+                    b.line_to(Point::new(w * 0.34, split_y * 0.88));
+                    b.line_to(Point::new(w * 0.52, split_y * 0.64));
+                    b.line_to(Point::new(w * 0.74, split_y * 0.85));
+                    b.line_to(Point::new(w * 0.90, split_y * 0.70));
+                    b.line_to(Point::new(w, split_y * 0.82));
+                    b.line_to(Point::new(w, split_y));
+                    b.close();
+                });
+                frame.fill(&near_mtn, xf(Color::from_rgb(0.16, 0.36, 0.22)));
 
-            let near_mtn = Path::new(|b| {
-                b.move_to(Point::new(0.0, split_y));
-                b.line_to(Point::new(w * 0.14, split_y * 0.68));
-                b.line_to(Point::new(w * 0.34, split_y * 0.88));
-                b.line_to(Point::new(w * 0.52, split_y * 0.64));
-                b.line_to(Point::new(w * 0.74, split_y * 0.85));
-                b.line_to(Point::new(w * 0.90, split_y * 0.70));
-                b.line_to(Point::new(w, split_y * 0.82));
-                b.line_to(Point::new(w, split_y));
-                b.close();
-            });
-            frame.fill(&near_mtn, xf(Color::from_rgb(0.16, 0.36, 0.22)));
+                // Faixa de 12 swatches (RGBCMY + 6 tons de cinza)
+                let swatches = [
+                    Color::from_rgb(0.88, 0.20, 0.20),
+                    Color::from_rgb(0.20, 0.78, 0.26),
+                    Color::from_rgb(0.20, 0.42, 0.90),
+                    Color::from_rgb(0.16, 0.78, 0.84),
+                    Color::from_rgb(0.86, 0.24, 0.78),
+                    Color::from_rgb(0.92, 0.82, 0.16),
+                    Color::from_rgb(0.08, 0.08, 0.08),
+                    Color::from_rgb(0.22, 0.22, 0.22),
+                    Color::from_rgb(0.38, 0.38, 0.38),
+                    Color::from_rgb(0.56, 0.56, 0.56),
+                    Color::from_rgb(0.74, 0.74, 0.74),
+                    Color::from_rgb(0.90, 0.90, 0.90),
+                ];
+                let sw_h = h - split_y;
+                let sw_w = w / swatches.len() as f32;
+                for (i, &c) in swatches.iter().enumerate() {
+                    frame.fill(
+                        &Path::rectangle(
+                            Point::new(i as f32 * sw_w, split_y),
+                            Size::new(sw_w + 0.5, sw_h),
+                        ),
+                        xf(c),
+                    );
+                }
 
-            // Faixa de 12 swatches (RGBCMY + 6 tons de cinza)
-            let swatches = [
-                Color::from_rgb(0.88, 0.20, 0.20),
-                Color::from_rgb(0.20, 0.78, 0.26),
-                Color::from_rgb(0.20, 0.42, 0.90),
-                Color::from_rgb(0.16, 0.78, 0.84),
-                Color::from_rgb(0.86, 0.24, 0.78),
-                Color::from_rgb(0.92, 0.82, 0.16),
-                Color::from_rgb(0.08, 0.08, 0.08),
-                Color::from_rgb(0.22, 0.22, 0.22),
-                Color::from_rgb(0.38, 0.38, 0.38),
-                Color::from_rgb(0.56, 0.56, 0.56),
-                Color::from_rgb(0.74, 0.74, 0.74),
-                Color::from_rgb(0.90, 0.90, 0.90),
-            ];
-            let sw_h = h - split_y;
-            let sw_w = w / swatches.len() as f32;
-            for (i, &c) in swatches.iter().enumerate() {
-                frame.fill(
-                    &Path::rectangle(
-                        Point::new(i as f32 * sw_w, split_y),
-                        Size::new(sw_w + 0.5, sw_h),
-                    ),
-                    xf(c),
+                frame.stroke(
+                    &Path::rectangle(Point::ORIGIN, bounds.size()),
+                    Stroke::default().with_color(theme::BORDER).with_width(1.0),
                 );
-            }
-
-            frame.stroke(
-                &Path::rectangle(Point::ORIGIN, bounds.size()),
-                Stroke::default().with_color(theme::BORDER).with_width(1.0),
-            );
-        });
+            });
 
         vec![geom]
     }

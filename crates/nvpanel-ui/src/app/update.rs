@@ -85,7 +85,26 @@ impl NvPanelApp {
                 self.active_screen = screen;
                 self.expanded_categories.insert(screen.category());
                 match screen {
-                    Screen::VfCurve => self.fetch_vf_curve_task(),
+                    Screen::Realtime => {
+                        self.chart_caches.invalidate_realtime();
+                        Task::none()
+                    }
+                    Screen::VfCurve => {
+                        self.chart_caches.invalidate_vf();
+                        self.fetch_vf_curve_task()
+                    }
+                    Screen::FanControl => {
+                        self.chart_caches.invalidate_fan();
+                        Task::none()
+                    }
+                    Screen::DesktopColor => {
+                        self.chart_caches.invalidate_color();
+                        Task::none()
+                    }
+                    Screen::Resolution => {
+                        self.chart_caches.invalidate_monitor();
+                        Task::none()
+                    }
                     Screen::DaemonLogs => self.fetch_logs_task(),
                     _ => Task::none(),
                 }

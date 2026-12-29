@@ -663,6 +663,34 @@ pub fn validate_process_name(name: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Variaveis exatas de loader/shell/runtime bloqueadas por seguranca em `env_3d`.
+const FORBIDDEN_ENV_3D_EXACT: &[&str] = &[
+    "PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "GLOBIGNORE",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "LOCPATH",
+    "NLSPATH",
+    "NODE_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+];
+
+/// Prefixos de variaveis de loader/interpretadores bloqueados por seguranca em `env_3d`.
+const FORBIDDEN_ENV_3D_PREFIXES: &[&str] =
+    &["LD_", "PYTHON", "PERL", "RUBY", "DYLD_", "BASH_FUNC_"];
+
+fn is_forbidden_env_3d_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    FORBIDDEN_ENV_3D_EXACT.contains(&upper.as_str())
+        || FORBIDDEN_ENV_3D_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
 pub fn validate_env_3d(env: &BTreeMap<String, String>) -> Result<(), CoreError> {
     if env.len() > MAX_ENV_3D_ENTRIES {
         return Err(CoreError::InvalidEnv3d(format!(
@@ -679,6 +707,11 @@ pub fn validate_env_3d(env: &BTreeMap<String, String>) -> Result<(), CoreError> 
                 .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
         if !valid_key {
             return Err(CoreError::InvalidEnv3d(format!("chave invalida '{key}'")));
+        }
+        if is_forbidden_env_3d_key(key) {
+            return Err(CoreError::InvalidEnv3d(format!(
+                "variavel de ambiente bloqueada por seguranca '{key}'"
+            )));
         }
         if value.len() > MAX_ENV_3D_VALUE_LEN || value.chars().any(char::is_control) {
             return Err(CoreError::InvalidEnv3d(format!(
@@ -3579,5 +3612,89 @@ speed_percent = 25
         let mut bad_high = GpuProfile::stock_default();
         bad_high.temp_limit_c = 120;
         assert!(bad_high.validate().is_err());
+    }
+
+    #[test]
+    fn validate_env_3d_blocks_dangerous_loader_shell_and_runtime_vars() {
+        let blocked_keys = [
+            "LD_PRELOAD",
+            "ld_preload",
+            "LD_LIBRARY_PATH",
+            "Ld_Audit",
+            "PATH",
+            "path",
+            "IFS",
+            "ifs",
+            "BASH_ENV",
+            "bash_env",
+            "ENV",
+            "env",
+            "CDPATH",
+            "GLOBIGNORE",
+            "GCONV_PATH",
+            "HOSTALIASES",
+            "LOCPATH",
+            "NLSPATH",
+            "PYTHONPATH",
+            "pythonstartup",
+            "PYTHONHOME",
+            "PERL5OPT",
+            "perl5lib",
+            "RUBYOPT",
+            "rubylib",
+            "NODE_OPTIONS",
+            "node_options",
+            "JAVA_TOOL_OPTIONS",
+            "java_tool_options",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_FUNC_evil",
+        ];
+
+        for key in blocked_keys {
+            let env = BTreeMap::from([(String::from(key), String::from("1"))]);
+            let err = validate_env_3d(&env).unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidEnv3d(_)),
+                "esperado bloqueio para '{key}', obtido: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_env_3d_allows_legitimate_graphics_variables() {
+        let allowed = BTreeMap::from([
+            (
+                String::from("__GL_SHADER_DISK_CACHE_SIZE"),
+                String::from("1073741824"),
+            ),
+            (
+                String::from("__GL_THREADED_OPTIMIZATIONS"),
+                String::from("1"),
+            ),
+            (String::from("__GL_MaxFramesAllowed"), String::from("1")),
+            (String::from("DXVK_FRAME_RATE"), String::from("180")),
+            (String::from("DXVK_ASYNC"), String::from("1")),
+            (String::from("VKD3D_CONFIG"), String::from("dxr")),
+            (
+                String::from("VK_ICD_FILENAMES"),
+                String::from("nvidia.json"),
+            ),
+            (
+                String::from("MESA_VK_WSI_PRESENT_MODE"),
+                String::from("fifo"),
+            ),
+            (String::from("PROTON_ENABLE_NVAPI"), String::from("1")),
+            (String::from("NV_PRIME_RENDER_OFFLOAD"), String::from("1")),
+            (String::from("MANGOHUD"), String::from("1")),
+            (String::from("MANGOHUD_CONFIG"), String::from("fps_only")),
+        ]);
+        assert!(validate_env_3d(&allowed).is_ok());
+
+        // Garantir que todas as chaves conhecidas da UI passam na validacao.
+        let known: BTreeMap<String, String> = KNOWN_ENV_3D_KEYS
+            .iter()
+            .map(|(k, _)| ((*k).to_owned(), String::from("1")))
+            .collect();
+        assert!(validate_env_3d(&known).is_ok());
     }
 }

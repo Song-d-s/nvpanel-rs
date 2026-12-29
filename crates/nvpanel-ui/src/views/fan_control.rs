@@ -5,10 +5,8 @@ use crate::staged::fan_mode_label;
 use crate::state::{Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
 use crate::views::{kv_row, offline_service_banner, section_card, status_badge};
-use crate::widgets::InteractiveFanCurveChart;
-use iced::widget::{
-    button, canvas::Canvas, column, container, pick_list, row, slider, text, toggler, Space,
-};
+use crate::widgets::view_fan_curve_chart;
+use iced::widget::{button, column, container, pick_list, row, slider, text, toggler, Space};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::FanMode;
 
@@ -150,15 +148,13 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             )
         }
         FanMode::Curve => {
-            let chart = Canvas::new(InteractiveFanCurveChart {
-                points: &app.staged.tuning.fan_curve.points,
-                critical_temp_c: app.staged.tuning.fan_curve.critical_temp_c,
-                live_temp_c: live_temp,
-                live_fan_percent: live_pct,
-                cache: &app.chart_caches.fan_curve,
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(310.0));
+            let chart = view_fan_curve_chart(
+                &app.staged.tuning.fan_curve.points,
+                app.staged.tuning.fan_curve.critical_temp_c,
+                live_temp,
+                live_pct,
+                &app.chart_caches.fan_curve,
+            );
 
             let intervals = vec![500u32, 1000, 2000];
             let side = column![
@@ -176,7 +172,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
                     ],
                     slider(
                         2.0..=8.0,
-                        f32::from(app.staged.tuning.fan_curve.hysteresis_c),
+                        f32::from(app.staged.tuning.fan_curve.hysteresis_c.clamp(2, 8)),
                         |v| Message::FanHysteresisChanged(v.round() as u8),
                     )
                     .step(1.0_f32)

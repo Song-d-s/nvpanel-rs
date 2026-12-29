@@ -1,14 +1,18 @@
-//! Curva Tensao / Frequencia (V/F) interativa (Tela 4) com `canvas::Cache` para camada base
-//! e overlay leve para crosshair/tooltip.
+//! Curva Tensao / Frequencia (V/F) interativa (Tela 4) com `canvas::Cache` puramente vetorial,
+//! crosshair vetorial no hover e rotulos nativos externos para eixos X/Y e estado vazio.
 
 use crate::state::Message;
 use crate::theme;
-use crate::widgets::{inner_plot_rect, map_to_plot, unmap_from_plot};
-use iced::alignment;
+use crate::widgets::{
+    canvas_frame_size_for_bounds, compact_plot_rect, draw_dashed_h_line, draw_dashed_v_line,
+    draw_h_line, draw_v_line, map_to_plot, stroke_dashed_polyline_safe, stroke_polyline_safe,
+    unmap_from_plot, x_axis_labels, y_axis_labels, DashStyle,
+};
 use iced::event;
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, LineDash, Path, Stroke, Text};
-use iced::{Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
+use iced::widget::{column, container, row, stack, text, Space};
+use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Theme};
 use nvpanel_core::{
     effective_vf_freq_khz, VfPoint, VF_PASCAL_CLOCK_STEP_KHZ, VF_POINT_OFFSET_MAX_KHZ,
     VF_POINT_OFFSET_MIN_KHZ,
@@ -89,7 +93,7 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<Message>) {
-        let Some(plot) = inner_plot_rect(bounds.size()) else {
+        let Some(plot) = compact_plot_rect(bounds.size()) else {
             return (event::Status::Ignored, None);
         };
         let Some(chart_bounds) = vf_chart_bounds(self.points, self.staged_offsets) else {
@@ -180,30 +184,25 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let base_geom = self.cache.draw(renderer, bounds.size(), |frame| {
+        let frame_size = canvas_frame_size_for_bounds(bounds);
+        let base_geom = self.cache.draw(renderer, frame_size, |frame| {
             frame.fill(
                 &Path::rectangle(Point::ORIGIN, bounds.size()),
                 theme::BG_APP,
             );
 
-            let Some(plot) = inner_plot_rect(bounds.size()) else {
+            let Some(plot) = compact_plot_rect(bounds.size()) else {
                 return;
             };
             let Some(cb) = vf_chart_bounds(self.points, self.staged_offsets) else {
-                frame.fill_text(Text {
-                    content: String::from("Nenhum ponto V/F lido via NvAPI."),
-                    position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
-                    color: theme::TEXT_MUTED,
-                    size: Pixels(theme::TEXT_BODY),
-                    font: theme::font_ui(),
-                    horizontal_alignment: alignment::Horizontal::Center,
-                    vertical_alignment: alignment::Vertical::Center,
-                    ..Text::default()
-                });
+                frame.stroke(
+                    &Path::rectangle(plot.position(), plot.size()),
+                    Stroke::default().with_color(theme::BORDER).with_width(1.0),
+                );
                 return;
             };
 
-            draw_vf_grid(frame, plot, &cb);
+            draw_vf_grid(frame, plot);
             draw_vf_curves(
                 frame,
                 plot,
@@ -219,62 +218,44 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
             );
         });
 
-        let Some(plot) = inner_plot_rect(bounds.size()) else {
+        let Some(plot) = compact_plot_rect(bounds.size()) else {
             return vec![base_geom];
         };
-        let Some(cb) = vf_chart_bounds(self.points, self.staged_offsets) else {
+        if vf_chart_bounds(self.points, self.staged_offsets).is_none() {
             return vec![base_geom];
-        };
+        }
         let Some(pos) = cursor.position_in(bounds).filter(|p| plot.contains(*p)) else {
             return vec![base_geom];
         };
 
-        let mut overlay = Frame::new(renderer, bounds.size());
-        draw_vf_crosshair(&mut overlay, plot, &cb, pos);
+        let mut overlay = Frame::new(renderer, frame_size);
+        draw_vf_crosshair(&mut overlay, plot, pos);
         vec![base_geom, overlay.into_geometry()]
     }
 }
 
-fn draw_vf_grid(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds) {
+fn draw_vf_grid(frame: &mut Frame, plot: Rectangle) {
     for i in 0..=4 {
         let t = i as f32 / 4.0;
-        let mhz = cb.min_mhz + (cb.max_mhz - cb.min_mhz) * t;
         let y = plot.y + plot.height * (1.0 - t);
-        frame.stroke(
-            &Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)),
-            Stroke::default()
-                .with_color(theme::CHART_GRID)
-                .with_width(1.0),
+        draw_h_line(
+            frame,
+            plot.x,
+            plot.x + plot.width,
+            y,
+            1.0,
+            theme::CHART_GRID,
         );
-        frame.fill_text(Text {
-            content: format!("{mhz:.0}"),
-            position: Point::new(plot.x - 6.0, y),
-            color: theme::TEXT_MUTED,
-            size: Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Right,
-            vertical_alignment: alignment::Vertical::Center,
-            ..Text::default()
-        });
 
-        let mv = cb.min_mv + (cb.max_mv - cb.min_mv) * t;
         let x = plot.x + plot.width * t;
-        frame.stroke(
-            &Path::line(Point::new(x, plot.y), Point::new(x, plot.y + plot.height)),
-            Stroke::default()
-                .with_color(theme::CHART_GRID)
-                .with_width(1.0),
+        draw_v_line(
+            frame,
+            x,
+            plot.y,
+            plot.y + plot.height,
+            1.0,
+            theme::CHART_GRID,
         );
-        frame.fill_text(Text {
-            content: format!("{mv:.0} mV"),
-            position: Point::new(x, plot.y + plot.height + 12.0),
-            color: theme::TEXT_MUTED,
-            size: Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Center,
-            vertical_alignment: alignment::Vertical::Center,
-            ..Text::default()
-        });
     }
 }
 
@@ -301,22 +282,14 @@ fn draw_vf_curves(
         })
         .collect();
     if stock_pts.len() >= 2 {
-        let stock_path = Path::new(|b| {
-            b.move_to(stock_pts[0]);
-            for &pt in stock_pts.iter().skip(1) {
-                b.line_to(pt);
-            }
-        });
-        frame.stroke(
-            &stock_path,
-            Stroke {
-                style: canvas::Style::Solid(theme::CHART_REF_LINE),
-                width: 1.5,
-                line_dash: LineDash {
-                    segments: &[5.0, 4.0],
-                    offset: 0,
-                },
-                ..Stroke::default()
+        stroke_dashed_polyline_safe(
+            frame,
+            &stock_pts,
+            DashStyle {
+                thickness: 1.5,
+                dash: 5.0,
+                gap: 4.0,
+                color: theme::CHART_REF_LINE,
             },
         );
     }
@@ -336,18 +309,7 @@ fn draw_vf_curves(
         })
         .collect();
     if active_pts.len() >= 2 {
-        let active_path = Path::new(|b| {
-            b.move_to(active_pts[0]);
-            for &pt in active_pts.iter().skip(1) {
-                b.line_to(pt);
-            }
-        });
-        frame.stroke(
-            &active_path,
-            Stroke::default()
-                .with_color(theme::ACCENT_NV)
-                .with_width(2.0),
-        );
+        stroke_polyline_safe(frame, &active_pts, 2.0, theme::ACCENT_NV);
     }
 
     let step = if active_pts.len() > 40 { 2 } else { 1 };
@@ -375,48 +337,121 @@ fn draw_vf_curves(
     }
 }
 
-fn draw_vf_crosshair(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds, pos: Point) {
-    frame.stroke(
-        &Path::line(
-            Point::new(pos.x, plot.y),
-            Point::new(pos.x, plot.y + plot.height),
-        ),
-        Stroke {
-            style: canvas::Style::Solid(theme::BORDER_STRONG),
-            width: 1.0,
-            line_dash: LineDash {
-                segments: &[3.0, 3.0],
-                offset: 0,
-            },
-            ..Stroke::default()
+fn draw_vf_crosshair(frame: &mut Frame, plot: Rectangle, pos: Point) {
+    draw_dashed_v_line(
+        frame,
+        pos.x,
+        plot.y,
+        plot.y + plot.height,
+        DashStyle {
+            thickness: 1.0,
+            dash: 3.0,
+            gap: 3.0,
+            color: theme::BORDER_STRONG,
         },
     );
-    let (mv, mhz) = unmap_from_plot(pos, cb.min_mv, cb.max_mv, cb.min_mhz, cb.max_mhz, plot);
-    let tip_text = format!("{mv:.0} mV | {mhz:.0} MHz");
-    let tip_w = 136.0;
-    let tip_x = (pos.x + 10.0).min(plot.x + plot.width - tip_w);
-    let tip_y = (pos.y - 26.0).max(plot.y + 4.0);
-    let tip_box = Path::rounded_rectangle(
-        Point::new(tip_x, tip_y),
-        Size::new(tip_w, 20.0),
-        theme::RADIUS_COMPACT.into(),
+    draw_dashed_h_line(
+        frame,
+        plot.x,
+        plot.x + plot.width,
+        pos.y,
+        DashStyle {
+            thickness: 1.0,
+            dash: 3.0,
+            gap: 3.0,
+            color: theme::BORDER,
+        },
     );
-    frame.fill(&tip_box, theme::BG_PANEL);
-    frame.stroke(
-        &tip_box,
-        Stroke::default()
-            .with_color(theme::BORDER_STRONG)
-            .with_width(1.0),
-    );
-    frame.fill_text(Text {
-        content: tip_text,
-        position: Point::new(tip_x + 6.0, tip_y + 10.0),
-        color: theme::TEXT_PRIMARY,
-        size: Pixels(theme::TEXT_MICRO),
-        font: theme::font_mono(),
-        vertical_alignment: alignment::Vertical::Center,
-        ..Text::default()
-    });
+}
+
+/// Compoe `InteractiveVfCurveChart` puramente vetorial com rotulos nativos externos
+/// para eixos MHz / mV e mensagem de estado vazio (sem texto dentro do `Canvas`).
+pub fn view_vf_curve_chart<'a>(
+    points: &'a [VfPoint],
+    staged_offsets: &'a BTreeMap<u8, i32>,
+    selected_idx: Option<usize>,
+    editable: bool,
+    cache: &'a canvas::Cache,
+) -> Element<'a, Message> {
+    let chart_h = 310.0;
+    let y_w = 48.0;
+
+    let canvas_el: Element<'a, Message> = Canvas::new(InteractiveVfCurveChart {
+        points,
+        staged_offsets,
+        selected_idx,
+        editable,
+        cache,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(chart_h))
+    .into();
+
+    let Some(cb) = vf_chart_bounds(points, staged_offsets) else {
+        return stack![
+            canvas_el,
+            container(
+                text("Nenhum ponto V/F lido via NvAPI.")
+                    .font(theme::font_ui())
+                    .size(theme::TEXT_BODY)
+                    .color(theme::TEXT_MUTED),
+            )
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(chart_h)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(chart_h))
+        .into();
+    };
+
+    let mut y_col = column![].width(Length::Fill).height(Length::Fill);
+    for (idx, lbl) in y_axis_labels(cb.min_mhz, cb.max_mhz, "")
+        .into_iter()
+        .enumerate()
+    {
+        if idx > 0 {
+            y_col = y_col.push(Space::with_height(Length::Fill));
+        }
+        y_col = y_col.push(
+            container(
+                text(lbl)
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_MUTED),
+            )
+            .align_right(Length::Fill),
+        );
+    }
+    let y_axis = container(y_col)
+        .width(Length::Fixed(y_w))
+        .height(Length::Fixed(chart_h))
+        .padding([4.0, 0.0]);
+
+    let mut x_row = row![Space::with_width(Length::Fixed(y_w + 6.0))]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    for (idx, lbl) in x_axis_labels(cb.min_mv, cb.max_mv, " mV")
+        .into_iter()
+        .enumerate()
+    {
+        if idx > 0 {
+            x_row = x_row.push(Space::with_width(Length::Fill));
+        }
+        x_row = x_row.push(
+            text(lbl)
+                .font(theme::font_mono())
+                .size(theme::TEXT_MICRO)
+                .color(theme::TEXT_MUTED),
+        );
+    }
+
+    column![
+        row![y_axis, canvas_el].spacing(6).width(Length::Fill),
+        x_row,
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .into()
 }
 
 #[cfg(test)]

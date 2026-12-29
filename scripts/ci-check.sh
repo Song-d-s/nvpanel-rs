@@ -125,6 +125,11 @@ root = pathlib.Path(".")
 forbidden_re = re.compile(
     r"\.unwrap\(|\.expect\(|panic!\(|todo!\(|unimplemented!\(|unreachable!\("
 )
+forbidden_widget_align_re = re.compile(
+    r"\b(?:Horizontal::(?:Center|Right)|Vertical::(?:Center|Bottom))\b"
+)
+forbidden_widget_canvas_text_re = re.compile(r"\.(?:fill_text|draw_with)\s*\(")
+forbidden_widget_path_line_re = re.compile(r"\bPath::line\s*\(")
 allow_re = re.compile(r"#\[allow\(")
 str_re = re.compile(r'"(?:\\.|[^"\\])*"')
 
@@ -158,6 +163,7 @@ def strip_comments_and_strings(line, in_block_comment):
 
 violations = []
 nvkms_lib = pathlib.Path("crates/nvpanel-nvkms/src/lib.rs")
+ui_widgets_dir = pathlib.Path("crates/nvpanel-ui/src/widgets")
 
 for path in sorted(root.glob("crates/*/src/**/*.rs")):
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -169,10 +175,26 @@ for path in sorted(root.glob("crates/*/src/**/*.rs")):
     in_allow_attr = False
     allow_start_line = 0
     allow_awaiting_ffi = False
+    is_ui_widget = ui_widgets_dir in path.parents
 
     for lineno, raw in enumerate(lines, 1):
         cleaned, in_block_comment = strip_comments_and_strings(raw, in_block_comment)
         trimmed = cleaned.strip()
+
+        if is_ui_widget:
+            m_align = forbidden_widget_align_re.search(cleaned)
+            if m_align:
+                violations.append(
+                    f"{path}:{lineno}: alinhamento proibido '{m_align.group(0)}' em widgets Canvas (risco de crash NaN em tiny-skia; use Horizontal::Left e Vertical::Top): {raw.strip()}"
+                )
+            if not in_cfg_test and forbidden_widget_canvas_text_re.search(cleaned):
+                violations.append(
+                    f"{path}:{lineno}: texto dentro de Canvas ('.fill_text(' / '.draw_with(') proibido em widgets (causa panic NaN em tiny-skia ou corrupcao de malha no wgpu; use widgets text(...) nativos externos): {raw.strip()}"
+                )
+            if not in_cfg_test and forbidden_widget_path_line_re.search(cleaned):
+                violations.append(
+                    f"{path}:{lineno}: Path::line(...) proibido em widgets Canvas (linhas horizontais/verticais tem area zero e sofrem culling em iced_tiny_skia 0.13.0; use draw_h_line/draw_v_line/draw_dashed_*): {raw.strip()}"
+                )
 
         if not in_cfg_test:
             if re.match(r"^#\[cfg\(test\)\]", trimmed):

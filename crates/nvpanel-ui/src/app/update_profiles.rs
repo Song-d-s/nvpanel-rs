@@ -10,6 +10,214 @@ use nvpanel_core::{
     validate_profile_name, validate_vibrance, GpuProfile, CORE_OFFSET_MAX_MHZ, CORE_OFFSET_MIN_MHZ,
     MEM_OFFSET_MAX_MHZ, MEM_OFFSET_MIN_MHZ,
 };
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DIAGNOSTICS_EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn is_valid_private_root(value: &OsStr) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let path = Path::new(value);
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn resolve_diagnostics_dir_from_env(
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(xdg) = xdg_data_home.filter(|v| is_valid_private_root(v)) {
+        return Ok(PathBuf::from(xdg).join("nvpanel").join("diagnostics"));
+    }
+    if let Some(home) = home.filter(|v| is_valid_private_root(v)) {
+        return Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("nvpanel")
+            .join("diagnostics"));
+    }
+    if let Some(runtime) = xdg_runtime_dir.filter(|v| is_valid_private_root(v)) {
+        return Ok(PathBuf::from(runtime).join("nvpanel").join("diagnostics"));
+    }
+    Err(String::from(
+        "nenhum diretorio privado de usuario disponivel (XDG_DATA_HOME, HOME e XDG_RUNTIME_DIR ausentes ou invalidos)",
+    ))
+}
+
+fn default_diagnostics_dir() -> Result<PathBuf, String> {
+    let xdg = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    resolve_diagnostics_dir_from_env(xdg.as_deref(), home.as_deref(), runtime.as_deref())
+}
+
+fn ensure_private_diagnostics_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "diretorio de diagnostico invalido ou inseguro: {}",
+            dir.display()
+        ));
+    }
+
+    if let Some(parent) = dir.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(parent_meta) => {
+                if parent_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "diretorio pai de diagnostico nao pode ser symlink: {}",
+                        parent.display()
+                    ));
+                }
+                if !parent_meta.file_type().is_dir() {
+                    return Err(format!(
+                        "caminho pai de diagnostico existe mas nao e um diretorio: {}",
+                        parent.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "falha ao inspecionar diretorio pai '{}': {err}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "diretorio de diagnostico nao pode ser symlink: {}",
+                    dir.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "caminho de diagnostico existe mas nao e um diretorio: {}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder.create(dir).map_err(|create_err| {
+                format!(
+                    "nao foi possivel criar diretorio privado '{}': {create_err}",
+                    dir.display()
+                )
+            })?;
+
+            let meta = fs::symlink_metadata(dir).map_err(|meta_err| {
+                format!(
+                    "falha ao validar diretorio privado '{}': {meta_err}",
+                    dir.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "diretorio de diagnostico invalido apos criacao: {}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "falha ao inspecionar diretorio '{}': {err}",
+                dir.display()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        format!(
+            "falha ao aplicar permissao 0700 em '{}': {err}",
+            dir.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+fn write_diagnostics_file_exclusive(
+    dir: &Path,
+    file_name: &str,
+    report: &str,
+) -> Result<PathBuf, String> {
+    if file_name.is_empty()
+        || file_name.contains("..")
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "nome de arquivo de diagnostico invalido: {file_name}"
+        ));
+    }
+
+    ensure_private_diagnostics_dir(dir)?;
+
+    let path = dir.join(file_name);
+    if path.parent() != Some(dir) {
+        return Err(format!(
+            "caminho de destino fora do diretorio privado: {}",
+            path.display()
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(&path).map_err(|err| {
+        format!(
+            "nao foi possivel criar arquivo exclusivo '{}': {err}",
+            path.display()
+        )
+    })?;
+
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(report.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&path);
+        return Err(format!(
+            "falha ao gravar diagnostico em '{}': {err}",
+            path.display()
+        ));
+    }
+
+    Ok(path)
+}
+
+fn export_diagnostics_to_dir(dir: &Path, ts: u64, report: &str) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let seq = DIAGNOSTICS_EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = format!("nvpanel-diagnostics-{ts}-{pid}-{seq}.txt");
+    write_diagnostics_file_exclusive(dir, &file_name, report)
+}
 
 impl NvPanelApp {
     fn selected_three_d_program_ready(&self) -> bool {
@@ -622,10 +830,15 @@ impl NvPanelApp {
             Message::ExportDiagnostics => {
                 self.open_menu = None;
                 let report = build_diagnostics_report(self);
-                let ts = current_unix_secs();
-                let path = std::env::temp_dir().join(format!("nvpanel-diagnostics-{ts}.txt"));
-                match std::fs::write(&path, &report) {
-                    Ok(()) => {
+                let dir = match default_diagnostics_dir() {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        self.show_toast(ToastLevel::Error, format!("Falha ao exportar: {err}"));
+                        return Task::none();
+                    }
+                };
+                match export_diagnostics_to_dir(&dir, current_unix_secs(), &report) {
+                    Ok(path) => {
                         self.show_toast(
                             ToastLevel::Success,
                             format!("Diagnostico exportado em {}", path.display()),
@@ -758,5 +971,178 @@ impl NvPanelApp {
                 res,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_test_root(label: &str) -> PathBuf {
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nvpanel-ui-diag-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_diagnostics_dir_precedence_and_no_tmp_fallback() {
+        let xdg = OsString::from("/var/tmp/xdg-data");
+        let home = OsString::from("/home/tester");
+        let runtime = OsString::from("/run/user/1000");
+
+        assert_eq!(
+            resolve_diagnostics_dir_from_env(Some(&xdg), Some(&home), Some(&runtime)).unwrap(),
+            PathBuf::from("/var/tmp/xdg-data/nvpanel/diagnostics")
+        );
+        assert_eq!(
+            resolve_diagnostics_dir_from_env(None, Some(&home), Some(&runtime)).unwrap(),
+            PathBuf::from("/home/tester/.local/share/nvpanel/diagnostics")
+        );
+        assert_eq!(
+            resolve_diagnostics_dir_from_env(None, None, Some(&runtime)).unwrap(),
+            PathBuf::from("/run/user/1000/nvpanel/diagnostics")
+        );
+
+        let relative = OsString::from("relative/path");
+        let traversal = OsString::from("/home/tester/../evil");
+        assert!(resolve_diagnostics_dir_from_env(Some(&relative), Some(&traversal), None).is_err());
+        assert!(resolve_diagnostics_dir_from_env(None, None, None).is_err());
+    }
+
+    #[test]
+    fn export_diagnostics_creates_private_dir_0700_and_file_0600_with_unique_names() {
+        let root = make_test_root("perms");
+        let diag_dir = root.join("nvpanel").join("diagnostics");
+
+        let p1 = export_diagnostics_to_dir(&diag_dir, 1_700_000_000, "relatorio-1").unwrap();
+        let p2 = export_diagnostics_to_dir(&diag_dir, 1_700_000_000, "relatorio-2").unwrap();
+
+        assert_ne!(p1, p2);
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "relatorio-1");
+        assert_eq!(fs::read_to_string(&p2).unwrap(), "relatorio-2");
+
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::symlink_metadata(&diag_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::symlink_metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_diagnostics_file_exclusive_rejects_symlink_and_overwrite() {
+        let root = make_test_root("symlink");
+        let diag_dir = root.join("nvpanel").join("diagnostics");
+        ensure_private_diagnostics_dir(&diag_dir).unwrap();
+
+        // 1. Recusa sobrescrita de arquivo existente.
+        let existing_name = "nvpanel-diagnostics-existing.txt";
+        let existing_path = diag_dir.join(existing_name);
+        fs::write(&existing_path, "conteudo-original").unwrap();
+        assert!(write_diagnostics_file_exclusive(&diag_dir, existing_name, "novo").is_err());
+        assert_eq!(
+            fs::read_to_string(&existing_path).unwrap(),
+            "conteudo-original"
+        );
+
+        #[cfg(unix)]
+        {
+            // 2. Recusa symlink apontando para arquivo alvo existente.
+            let victim = root.join("victim.txt");
+            fs::write(&victim, "intacto").unwrap();
+            let link_name = "nvpanel-diagnostics-link.txt";
+            symlink(&victim, diag_dir.join(link_name)).unwrap();
+            assert!(write_diagnostics_file_exclusive(&diag_dir, link_name, "atacante").is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "intacto");
+
+            // 3. Recusa symlink quebrado (dangling symlink).
+            let dangling_target = root.join("should-not-exist.txt");
+            let dangling_name = "nvpanel-diagnostics-dangling.txt";
+            symlink(&dangling_target, diag_dir.join(dangling_name)).unwrap();
+            assert!(
+                write_diagnostics_file_exclusive(&diag_dir, dangling_name, "atacante").is_err()
+            );
+            assert!(!dangling_target.exists());
+
+            // 4. Recusa symlink como diretorio de diagnostico.
+            let real_target_dir = root.join("real-dir");
+            fs::create_dir_all(&real_target_dir).unwrap();
+            let symlink_dir = root.join("symlink-diag-dir");
+            symlink(&real_target_dir, &symlink_dir).unwrap();
+            assert!(write_diagnostics_file_exclusive(&symlink_dir, "ok.txt", "dados").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_diagnostics_dir_rejects_symlink_parent_even_when_diagnostics_exists() {
+        let root = make_test_root("parent-symlink-existing");
+        let external_nvpanel = root.join("external-nvpanel");
+        let external_diag = external_nvpanel.join("diagnostics");
+        fs::create_dir_all(&external_diag).unwrap();
+
+        let xdg_root = root.join("xdg-data");
+        fs::create_dir_all(&xdg_root).unwrap();
+        let symlinked_nvpanel = xdg_root.join("nvpanel");
+        symlink(&external_nvpanel, &symlinked_nvpanel).unwrap();
+
+        let diag_dir = symlinked_nvpanel.join("diagnostics");
+        let err = write_diagnostics_file_exclusive(&diag_dir, "report.txt", "segredo").unwrap_err();
+        assert!(
+            err.contains("pai"),
+            "esperado erro apontando diretorio pai symlink, obtido: {err}"
+        );
+        assert!(!external_diag.join("report.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_diagnostics_accepts_legitimate_symlinked_xdg_data_home() {
+        let root = make_test_root("xdg-symlink-ok");
+        let real_xdg = root.join("real-xdg-data");
+        fs::create_dir_all(&real_xdg).unwrap();
+
+        let symlink_xdg = root.join("xdg-data-link");
+        symlink(&real_xdg, &symlink_xdg).unwrap();
+
+        let diag_dir =
+            resolve_diagnostics_dir_from_env(Some(symlink_xdg.as_os_str()), None, None).unwrap();
+        let first = export_diagnostics_to_dir(&diag_dir, 1_700_000_001, "relatorio-a").unwrap();
+        let second = export_diagnostics_to_dir(&diag_dir, 1_700_000_001, "relatorio-b").unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "relatorio-a");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "relatorio-b");
+        let dir_mode = fs::symlink_metadata(&diag_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::symlink_metadata(&first).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
