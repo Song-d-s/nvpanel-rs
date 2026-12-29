@@ -4,10 +4,18 @@ use crate::kde_proxy::connect_kde;
 use crate::proxy::format_dbus_error;
 use anyhow::{bail, Context, Result};
 use nvpanel_core::{
-    ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
-    DisplayModeInfo, TimingStandard,
+    parse_hz_to_mhz, validate_output_name, validate_vibrance, ColorCalibration, ColorProfileTarget,
+    ColorRangeKind, ColorSpaceKind, CustomModeRequest, DisplayModeInfo, DisplayOutputInfo,
+    PendingDisplayChange, TimingStandard,
 };
 use std::cmp::Ordering;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeSpec {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayCommand {
@@ -74,8 +82,9 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
             if args.len() != 3 {
                 bail!("uso: nvpanel-cli display remove-mode <output> <index>");
             }
-            let output_name = args[1].clone();
-            let mode_index: u32 = args[2]
+            let output_name = validate_cli_output_name(&args[1])?;
+            let raw_idx = args[2].trim().strip_prefix('#').unwrap_or(args[2].trim());
+            let mode_index: u32 = raw_idx
                 .parse()
                 .with_context(|| format!("indice de modo customizado invalido: '{}'", args[2]))?;
             Ok(DisplayCommand::RemoveMode {
@@ -85,19 +94,25 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
         }
         Some("apply-mode") => {
             if args.len() != 3 {
-                bail!("uso: nvpanel-cli display apply-mode <output> <mode_id>");
+                bail!("uso: nvpanel-cli display apply-mode <output> <mode_id|WxH@Hz>");
             }
+            let output_name = validate_cli_output_name(&args[1])?;
+            let mode_id = normalize_mode_selector(&args[2])?;
             Ok(DisplayCommand::ApplyMode {
-                output_name: args[1].clone(),
-                mode_id: args[2].clone(),
+                output_name,
+                mode_id,
             })
         }
         Some("confirm") => {
             if args.len() != 2 {
                 bail!("uso: nvpanel-cli display confirm <token>");
             }
+            let token = args[1].trim();
+            if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                bail!("token de confirmacao invalido: '{}'", args[1]);
+            }
             Ok(DisplayCommand::Confirm {
-                token: args[1].clone(),
+                token: token.to_owned(),
             })
         }
         Some("revert") => {
@@ -111,20 +126,23 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
             if args.len() != 3 {
                 bail!("uso: nvpanel-cli display set-vibrance <output> <value>");
             }
-            let output_name = args[1].clone();
+            let output_name = validate_cli_output_name(&args[1])?;
             let value: i32 = args[2]
+                .trim()
                 .parse()
                 .with_context(|| format!("valor de vibrance invalido: '{}'", args[2]))?;
+            validate_vibrance(value).map_err(|err| anyhow::anyhow!("{err}"))?;
             Ok(DisplayCommand::SetVibrance { output_name, value })
         }
         Some("set-color-output") => {
             if args.len() != 4 {
                 bail!("uso: nvpanel-cli display set-color-output <output> <rgb|ycbcr444|ycbcr422> <full|limited>");
             }
+            let output_name = validate_cli_output_name(&args[1])?;
             let color_space = ColorSpaceKind::parse_str(&args[2])?;
             let color_range = ColorRangeKind::parse_str(&args[3])?;
             Ok(DisplayCommand::SetColorOutput {
-                output_name: args[1].clone(),
+                output_name,
                 color_space,
                 color_range,
             })
@@ -142,26 +160,213 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
     }
 }
 
-fn parse_add_mode(args: &[String]) -> Result<DisplayCommand> {
-    if args.len() < 4 {
+fn validate_cli_output_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    validate_output_name(trimmed).map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(trimmed.to_owned())
+}
+
+/// Interpreta uma taxa de atualizacao informada pelo usuario no CLI em mHz:
+/// - `<int>mHz` ou inteiro `>= 1000` (ex.: `60000`, `170000`, `170000mHz`): milliHz exato;
+/// - `<num>Hz` (ex.: `170Hz`, `169.908Hz`), decimal (`170.0`, `143,998`) ou inteiro `1..1000` (`170`): Hz -> mHz.
+pub fn parse_refresh_input_to_mhz(raw: &str) -> Result<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("taxa de atualizacao vazia");
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("mhz") {
+        let num_part = trimmed[..trimmed.len() - 3].trim();
+        let mhz: u32 = num_part
+            .parse()
+            .with_context(|| format!("refresh_mhz invalido: '{raw}'"))?;
+        if mhz == 0 {
+            bail!("refresh_mhz invalido: '{raw}'");
+        }
+        return Ok(mhz);
+    }
+
+    if lower.ends_with("hz") {
+        let num_part = trimmed[..trimmed.len() - 2].trim();
+        return parse_hz_to_mhz(num_part)
+            .map_err(|err| anyhow::anyhow!("refresh invalido '{raw}': {err}"));
+    }
+
+    if trimmed.contains('.') || trimmed.contains(',') {
+        return parse_hz_to_mhz(trimmed)
+            .map_err(|err| anyhow::anyhow!("refresh invalido '{raw}': {err}"));
+    }
+
+    let value: u32 = trimmed
+        .parse()
+        .with_context(|| format!("refresh_mhz invalido: '{raw}'"))?;
+    if value == 0 {
+        bail!("refresh_mhz invalido: '{raw}'");
+    }
+    if value < 1_000 {
+        return value
+            .checked_mul(1_000)
+            .context("overflow ao converter Hz para mHz");
+    }
+    Ok(value)
+}
+
+/// Interpreta especificacao textual de modo `<W>x<H>@<refresh>` (ex.: `1280x1080@170Hz`,
+/// `1280x1080@169.908`, `1280x1080@170000mHz`), tolerando sufixos `*`/`!` de `kscreen-doctor -o`.
+pub fn parse_mode_spec(raw: &str) -> Result<ModeSpec> {
+    let cleaned = raw.trim().trim_end_matches(['*', '!']).trim();
+    let (res_part, refresh_part) = cleaned.split_once('@').with_context(|| {
+        format!("especificacao de modo invalida '{raw}': esperado <W>x<H>@<Hz>")
+    })?;
+    let (w_str, h_str) = res_part
+        .split_once(['x', 'X'])
+        .with_context(|| format!("resolucao invalida em '{raw}': esperado <W>x<H>@<Hz>"))?;
+    let width: u32 = w_str
+        .trim()
+        .parse()
+        .with_context(|| format!("largura invalida em '{raw}'"))?;
+    let height: u32 = h_str
+        .trim()
+        .parse()
+        .with_context(|| format!("altura invalida em '{raw}'"))?;
+    if width == 0 || height == 0 {
+        bail!("resolucao invalida em '{raw}': largura e altura devem ser maiores que zero");
+    }
+    let refresh_mhz = parse_refresh_input_to_mhz(refresh_part)?;
+    Ok(ModeSpec {
+        width,
+        height,
+        refresh_mhz,
+    })
+}
+
+/// Normaliza o seletor de modo aceito por `display apply-mode`:
+/// - ID direto (`"2"`, `"32"`) ou com prefixo da UI (`"#32"` -> `"32"`);
+/// - Entrada completa do `kscreen-doctor -o` (`"32:1280x1080@169.91*"` -> `"32"`);
+/// - Especificacao textual (`"1280x1080@170Hz"`), validada aqui e resolvida contra `ListOutputs`.
+pub fn normalize_mode_selector(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("mode_id invalido: '{raw}'");
+    }
+    let without_hash = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if without_hash.is_empty() {
+        bail!("mode_id invalido: '{raw}'");
+    }
+
+    if let Some((prefix, rest)) = without_hash.split_once(':') {
+        let id = prefix.trim();
+        if !id.is_empty()
+            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+            && rest.contains('@')
+            && (rest.contains('x') || rest.contains('X'))
+        {
+            let _ = parse_mode_spec(rest)?;
+            return Ok(id.to_owned());
+        }
+    }
+
+    if without_hash.contains('@') && (without_hash.contains('x') || without_hash.contains('X')) {
+        let spec = parse_mode_spec(without_hash)?;
+        return Ok(format!(
+            "{}x{}@{}mHz",
+            spec.width, spec.height, spec.refresh_mhz
+        ));
+    }
+
+    if without_hash.chars().any(char::is_whitespace) {
+        bail!("mode_id invalido (nao pode conter espacos): '{raw}'");
+    }
+    Ok(without_hash.to_owned())
+}
+
+/// Resolve uma especificacao `<W>x<H>@<refresh>` contra os modos reportados pela saida.
+/// Usa tolerancia de ate `1500 mHz` (1.5 Hz) para casar taxas solicitadas (ex.: `170 Hz`)
+/// com a taxa efetiva calculada por CVT-RB (ex.: `169.908 Hz`).
+pub fn resolve_mode_id_from_outputs(
+    outputs: &[DisplayOutputInfo],
+    output_name: &str,
+    spec: ModeSpec,
+) -> Result<String> {
+    let output = outputs
+        .iter()
+        .find(|o| o.name == output_name)
+        .with_context(|| format!("saida de video '{output_name}' nao encontrada"))?;
+
+    let mut matches: Vec<(&DisplayModeInfo, u32)> = output
+        .modes
+        .iter()
+        .filter(|m| m.width == spec.width && m.height == spec.height)
+        .filter_map(|m| {
+            let diff = m.refresh_mhz.abs_diff(spec.refresh_mhz);
+            (diff <= 1_500).then_some((m, diff))
+        })
+        .collect();
+
+    matches.sort_by(|(ma, da), (mb, db)| da.cmp(db).then_with(|| compare_mode_ids(&ma.id, &mb.id)));
+
+    if let Some((best, _)) = matches.first() {
+        return Ok(best.id.clone());
+    }
+
+    let same_res: Vec<String> = sort_display_modes(&output.modes)
+        .into_iter()
+        .filter(|m| m.width == spec.width && m.height == spec.height)
+        .map(|m| format!("{} ({:.3} Hz)", m.id, f64::from(m.refresh_mhz) / 1000.0))
+        .collect();
+
+    if same_res.is_empty() {
         bail!(
-            "uso: nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz> [--timing reduced|full]"
+            "modo {}x{}@{:.3} Hz nao encontrado na saida '{output_name}'. Crie-o antes com `nvpanel-cli display add-mode {output_name} {} {} {} --timing reduced` ou consulte `nvpanel-cli display list`",
+            spec.width,
+            spec.height,
+            f64::from(spec.refresh_mhz) / 1000.0,
+            spec.width,
+            spec.height,
+            spec.refresh_mhz
         );
     }
 
-    let output_name = args[0].clone();
-    let width: u32 = args[1]
-        .parse()
-        .with_context(|| format!("largura invalida: '{}'", args[1]))?;
-    let height: u32 = args[2]
-        .parse()
-        .with_context(|| format!("altura invalida: '{}'", args[2]))?;
-    let refresh_mhz: u32 = args[3]
-        .parse()
-        .with_context(|| format!("refresh_mhz invalido: '{}'", args[3]))?;
+    bail!(
+        "nenhum modo {}x{} proximo de {:.3} Hz encontrado na saida '{output_name}'. Modos disponiveis nessa resolucao: {}",
+        spec.width,
+        spec.height,
+        f64::from(spec.refresh_mhz) / 1000.0,
+        same_res.join(", ")
+    )
+}
+
+fn parse_add_mode(args: &[String]) -> Result<DisplayCommand> {
+    const USAGE: &str = "uso: nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz|refresh_hz> [--timing reduced|full] (ou <output> <W>x<H>@<refresh> [--timing reduced|full])";
+
+    if args.len() < 2 {
+        bail!("{USAGE}");
+    }
+
+    let output_name = validate_cli_output_name(&args[0])?;
+
+    let (width, height, refresh_mhz, rest) =
+        if args[1].contains('@') && (args[1].contains('x') || args[1].contains('X')) {
+            let spec = parse_mode_spec(&args[1])?;
+            (spec.width, spec.height, spec.refresh_mhz, &args[2..])
+        } else {
+            if args.len() < 4 {
+                bail!("{USAGE}");
+            }
+            let width: u32 = args[1]
+                .trim()
+                .parse()
+                .with_context(|| format!("largura invalida: '{}'", args[1]))?;
+            let height: u32 = args[2]
+                .trim()
+                .parse()
+                .with_context(|| format!("altura invalida: '{}'", args[2]))?;
+            let refresh_mhz = parse_refresh_input_to_mhz(&args[3])?;
+            (width, height, refresh_mhz, &args[4..])
+        };
 
     let mut timing = TimingStandard::Reduced;
-    let rest = &args[4..];
     match rest {
         [] => {}
         [flag, val] if flag == "--timing" => {
@@ -171,24 +376,25 @@ fn parse_add_mode(args: &[String]) -> Result<DisplayCommand> {
             timing = parse_timing(&single["--timing=".len()..])?;
         }
         _ => {
-            bail!(
-                "uso: nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz> [--timing reduced|full]"
-            );
+            bail!("{USAGE}");
         }
     }
 
-    Ok(DisplayCommand::AddMode(CustomModeRequest {
+    let req = CustomModeRequest {
         output_name,
         width,
         height,
         refresh_mhz,
         timing,
-    }))
+    };
+    req.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
+
+    Ok(DisplayCommand::AddMode(req))
 }
 
 fn parse_timing(raw: &str) -> Result<TimingStandard> {
-    match raw.to_ascii_lowercase().as_str() {
-        "reduced" => Ok(TimingStandard::Reduced),
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "reduced" | "cvt-rb" => Ok(TimingStandard::Reduced),
         "full" => Ok(TimingStandard::Full),
         _ => bail!("timing invalido '{raw}': use 'reduced' ou 'full'"),
     }
@@ -199,8 +405,8 @@ fn parse_set_icc(args: &[String]) -> Result<DisplayCommand> {
         bail!("uso: nvpanel-cli display set-icc <output> <sdr|hdr> <path|--reset>");
     }
 
-    let output_name = args[0].clone();
-    let target = match args[1].to_ascii_lowercase().as_str() {
+    let output_name = validate_cli_output_name(&args[0])?;
+    let target = match args[1].trim().to_ascii_lowercase().as_str() {
         "sdr" => ColorProfileTarget::Sdr,
         "hdr" => ColorProfileTarget::Hdr,
         other => bail!("alvo de cor invalido '{other}': use 'sdr' ou 'hdr'"),
@@ -264,7 +470,7 @@ fn parse_calibrate(args: &[String]) -> Result<DisplayCommand> {
         bail!("{USAGE}");
     }
 
-    let output_name = args[0].clone();
+    let output_name = validate_cli_output_name(&args[0])?;
     let mut target = ColorProfileTarget::Sdr;
     let mut reset = false;
     let mut brightness: Option<i32> = None;
@@ -356,6 +562,41 @@ fn kde_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
         action,
         err,
     )
+}
+
+pub fn format_pending_output(pending: &PendingDisplayChange) -> String {
+    if !pending.active {
+        return String::from("Nenhuma mudanca de display pendente.");
+    }
+    [
+        String::from("Mudanca de display pendente:"),
+        format!("  Saida:      {}", pending.output_name),
+        format!("  Resumo:     {}", pending.summary),
+        format!("  Token:      {}", pending.token),
+        format!("  Expira em:  {} (unix)", pending.expires_unix_secs),
+        format!(
+            "Confirme com: nvpanel-cli display confirm {}",
+            pending.token
+        ),
+        String::from("Reverta com:  nvpanel-cli display revert"),
+    ]
+    .join("\n")
+}
+
+pub fn format_apply_mode_output(pending: &PendingDisplayChange) -> String {
+    [
+        format!("Modo aplicado em {} ({}).", pending.output_name, pending.summary),
+        format!("Token de confirmacao: {}", pending.token),
+        String::from(
+            "AVISO: a configuracao sera revertida automaticamente em 15 segundos caso nao seja confirmada.",
+        ),
+        format!(
+            "Para confirmar: nvpanel-cli display confirm {}",
+            pending.token
+        ),
+        String::from("Para reverter agora: nvpanel-cli display revert"),
+    ]
+    .join("\n")
 }
 
 pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
@@ -474,19 +715,7 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             let pending = proxy.get_pending_change().await.map_err(|err| {
                 kde_dbus_err("falha ao consultar GetPendingChange no nvpanel-kde", err)
             })?;
-            if !pending.active {
-                println!("Nenhuma mudanca de display pendente.");
-            } else {
-                println!("Mudanca de display pendente:");
-                println!("  Saida:      {}", pending.output_name);
-                println!("  Resumo:     {}", pending.summary);
-                println!("  Token:      {}", pending.token);
-                println!("  Expira em:  {} (unix)", pending.expires_unix_secs);
-                println!(
-                    "Confirme com: nvpanel-cli display confirm {}",
-                    pending.token
-                );
-            }
+            println!("{}", format_pending_output(&pending));
             Ok(())
         }
         DisplayCommand::AddMode(req) => {
@@ -494,10 +723,11 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                 kde_dbus_err("falha ao adicionar modo customizado no nvpanel-kde", err)
             })?;
             println!(
-                "Modo customizado adicionado em {}: {}x{}@{} mHz ({}).",
+                "Modo customizado adicionado em {}: {}x{}@{:.3} Hz ({} mHz, {}).",
                 req.output_name,
                 req.width,
                 req.height,
+                f64::from(req.refresh_mhz) / 1000.0,
                 req.refresh_mhz,
                 req.timing.as_kscreen_str()
             );
@@ -520,25 +750,23 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             output_name,
             mode_id,
         } => {
+            let resolved_mode_id =
+                if mode_id.contains('@') && (mode_id.contains('x') || mode_id.contains('X')) {
+                    let spec = parse_mode_spec(&mode_id)?;
+                    let outputs = proxy.list_outputs().await.map_err(|err| {
+                        kde_dbus_err("falha ao consultar ListOutputs no nvpanel-kde", err)
+                    })?;
+                    resolve_mode_id_from_outputs(&outputs, &output_name, spec)?
+                } else {
+                    mode_id
+                };
             let pending = proxy
-                .apply_mode(&output_name, &mode_id)
+                .apply_mode(&output_name, &resolved_mode_id)
                 .await
                 .map_err(|err| {
                     kde_dbus_err("falha ao aplicar modo de display no nvpanel-kde", err)
                 })?;
-            println!(
-                "Modo aplicado em {} ({}).",
-                pending.output_name, pending.summary
-            );
-            println!("Token de confirmacao: {}", pending.token);
-            println!(
-                "AVISO: a configuracao sera revertida automaticamente em 15 segundos caso nao seja confirmada."
-            );
-            println!(
-                "Para confirmar: nvpanel-cli display confirm {}",
-                pending.token
-            );
-            println!("Para reverter agora: nvpanel-cli display revert");
+            println!("{}", format_apply_mode_output(&pending));
             Ok(())
         }
         DisplayCommand::Confirm { token } => {
@@ -908,5 +1136,176 @@ mod tests {
     fn default_color_source_label_distinguishes_sdr_srgb_from_hdr_edid() {
         assert_eq!(default_color_source_label(ColorProfileTarget::Sdr), "sRGB");
         assert_eq!(default_color_source_label(ColorProfileTarget::Hdr), "EDID");
+    }
+
+    #[test]
+    fn parse_refresh_and_compact_mode_strings_cover_hz_mhz_and_decimals() {
+        assert_eq!(parse_refresh_input_to_mhz("170000").unwrap(), 170_000);
+        assert_eq!(parse_refresh_input_to_mhz("170000mHz").unwrap(), 170_000);
+        assert_eq!(parse_refresh_input_to_mhz("170000 mhz").unwrap(), 170_000);
+        assert_eq!(parse_refresh_input_to_mhz("170").unwrap(), 170_000);
+        assert_eq!(parse_refresh_input_to_mhz("170Hz").unwrap(), 170_000);
+        assert_eq!(parse_refresh_input_to_mhz("170 hz").unwrap(), 170_000);
+        assert_eq!(parse_refresh_input_to_mhz("169.908").unwrap(), 169_908);
+        assert_eq!(parse_refresh_input_to_mhz("143,998Hz").unwrap(), 143_998);
+        assert!(parse_refresh_input_to_mhz("").is_err());
+        assert!(parse_refresh_input_to_mhz("0").is_err());
+        assert!(parse_refresh_input_to_mhz("0mHz").is_err());
+        assert!(parse_refresh_input_to_mhz("abc").is_err());
+
+        // add-mode com 170Hz e forma compacta 1280x1080@170Hz CVT-RB
+        assert_eq!(
+            parse_display_args(&s(&[
+                "add-mode", "DP-1", "1280", "1080", "170Hz", "--timing", "cvt-rb"
+            ]))
+            .unwrap(),
+            DisplayCommand::AddMode(CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1280,
+                height: 1080,
+                refresh_mhz: 170_000,
+                timing: TimingStandard::Reduced,
+            })
+        );
+        assert_eq!(
+            parse_display_args(&s(&[
+                "add-mode",
+                "DP-1",
+                "1280x1080@170Hz",
+                "--timing",
+                "reduced"
+            ]))
+            .unwrap(),
+            DisplayCommand::AddMode(CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1280,
+                height: 1080,
+                refresh_mhz: 170_000,
+                timing: TimingStandard::Reduced,
+            })
+        );
+        assert_eq!(
+            parse_display_args(&s(&["add-mode", "DP-1", "1280", "1080", "170"])).unwrap(),
+            DisplayCommand::AddMode(CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1280,
+                height: 1080,
+                refresh_mhz: 170_000,
+                timing: TimingStandard::Reduced,
+            })
+        );
+    }
+
+    #[test]
+    fn normalize_and_resolve_apply_mode_selectors_and_remove_mode_hash() {
+        assert_eq!(
+            parse_display_args(&s(&["apply-mode", "DP-1", "#32"])).unwrap(),
+            DisplayCommand::ApplyMode {
+                output_name: String::from("DP-1"),
+                mode_id: String::from("32"),
+            }
+        );
+        assert_eq!(
+            parse_display_args(&s(&["apply-mode", "DP-1", "32:1280x1080@169.91*"])).unwrap(),
+            DisplayCommand::ApplyMode {
+                output_name: String::from("DP-1"),
+                mode_id: String::from("32"),
+            }
+        );
+        assert_eq!(
+            parse_display_args(&s(&["apply-mode", "DP-1", "1280x1080@170Hz"])).unwrap(),
+            DisplayCommand::ApplyMode {
+                output_name: String::from("DP-1"),
+                mode_id: String::from("1280x1080@170000mHz"),
+            }
+        );
+        assert_eq!(
+            parse_display_args(&s(&["remove-mode", "DP-1", "#0"])).unwrap(),
+            DisplayCommand::RemoveMode {
+                output_name: String::from("DP-1"),
+                mode_index: 0,
+            }
+        );
+
+        let outputs = vec![DisplayOutputInfo {
+            id: 1,
+            name: String::from("DP-1"),
+            enabled: true,
+            connected: true,
+            current_mode_id: String::from("2"),
+            scale_percent: 100,
+            hdr_enabled: false,
+            sdr_icc_path: String::new(),
+            hdr_icc_path: String::new(),
+            color_profile_source: String::from("sRGB"),
+            hdr_color_profile_source: String::from("EDID"),
+            color_space: ColorSpaceKind::Rgb,
+            color_range: ColorRangeKind::Full,
+            vibrance: 0,
+            modes: vec![
+                DisplayModeInfo {
+                    id: String::from("2"),
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 179_999,
+                    is_current: true,
+                    is_preferred: false,
+                    is_custom: false,
+                },
+                DisplayModeInfo {
+                    id: String::from("32"),
+                    width: 1280,
+                    height: 1080,
+                    refresh_mhz: 169_908,
+                    is_current: false,
+                    is_preferred: false,
+                    is_custom: true,
+                },
+            ],
+        }];
+
+        let spec = parse_mode_spec("1280x1080@170Hz").unwrap();
+        assert_eq!(
+            resolve_mode_id_from_outputs(&outputs, "DP-1", spec).unwrap(),
+            "32"
+        );
+        let missing = parse_mode_spec("1280x1024@144Hz").unwrap();
+        let err = resolve_mode_id_from_outputs(&outputs, "DP-1", missing).unwrap_err();
+        assert!(err.to_string().contains("add-mode DP-1 1280 1024 144000"));
+    }
+
+    #[test]
+    fn parse_display_args_rejects_malformed_outputs_mode_ids_and_tokens() {
+        assert!(parse_display_args(&s(&["apply-mode", "-bad", "2"])).is_err());
+        assert!(parse_display_args(&s(&["apply-mode", "DP-1", ""])).is_err());
+        assert!(parse_display_args(&s(&["apply-mode", "DP-1", "#"])).is_err());
+        assert!(parse_display_args(&s(&["apply-mode", "DP-1", "2 3"])).is_err());
+        assert!(parse_display_args(&s(&["apply-mode", "DP-1", "1280x1080@abc"])).is_err());
+        assert!(parse_display_args(&s(&["confirm", ""])).is_err());
+        assert!(parse_display_args(&s(&["confirm", "bad token"])).is_err());
+        assert!(parse_display_args(&s(&["set-vibrance", "DP-1", "9999"])).is_err());
+        assert!(parse_display_args(&s(&["add-mode", "DP-1", "100", "100", "170Hz"])).is_err());
+    }
+
+    #[test]
+    fn format_apply_mode_and_pending_outputs_include_confirm_and_revert_commands() {
+        let none_text = format_pending_output(&PendingDisplayChange::none());
+        assert_eq!(none_text, "Nenhuma mudanca de display pendente.");
+
+        let pending = PendingDisplayChange {
+            active: true,
+            token: String::from("disp-abc-1"),
+            output_name: String::from("DP-1"),
+            summary: String::from("saida DP-1: modo 2 -> 32"),
+            expires_unix_secs: 1_700_000_015,
+        };
+        let apply_text = format_apply_mode_output(&pending);
+        assert!(apply_text.contains("nvpanel-cli display confirm disp-abc-1"));
+        assert!(apply_text.contains("nvpanel-cli display revert"));
+        assert!(apply_text.contains("15 segundos"));
+
+        let pending_text = format_pending_output(&pending);
+        assert!(pending_text.contains("nvpanel-cli display confirm disp-abc-1"));
+        assert!(pending_text.contains("nvpanel-cli display revert"));
     }
 }
