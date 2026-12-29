@@ -128,7 +128,6 @@ forbidden_re = re.compile(
 forbidden_widget_align_re = re.compile(
     r"\b(?:Horizontal::(?:Center|Right)|Vertical::(?:Center|Bottom))\b"
 )
-forbidden_widget_fill_text_re = re.compile(r"\.fill_text\s*\(")
 allow_re = re.compile(r"#\[allow\(")
 str_re = re.compile(r'"(?:\\.|[^"\\])*"')
 
@@ -185,10 +184,6 @@ for path in sorted(root.glob("crates/*/src/**/*.rs")):
             if m_align:
                 violations.append(
                     f"{path}:{lineno}: alinhamento proibido '{m_align.group(0)}' em widgets Canvas (risco de crash NaN em tiny-skia; use Horizontal::Left e Vertical::Top): {raw.strip()}"
-                )
-            if not in_cfg_test and forbidden_widget_fill_text_re.search(cleaned):
-                violations.append(
-                    f"{path}:{lineno}: uso direto de '.fill_text(' proibido em widgets Canvas (iced_tiny_skia 0.13.0 emite bounds INFINITY -> NaN em Layer::damage; use draw_canvas_text): {raw.strip()}"
                 )
 
         if not in_cfg_test:

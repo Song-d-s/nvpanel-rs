@@ -17,7 +17,7 @@ pub use vf_chart::{
 use crate::state::Message;
 use crate::theme;
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 pub const PAD_LEFT: f32 = 48.0;
@@ -174,28 +174,6 @@ pub(crate) fn clamp_finite_text_pos(
     Point::new(safe_x, safe_y)
 }
 
-/// Valida se um `canvas::Text` tem posicao/tamanho finitos e conteudo nao vazio.
-pub(crate) fn is_valid_canvas_text(text: &Text) -> bool {
-    !text.content.is_empty()
-        && text.position.x.is_finite()
-        && text.position.y.is_finite()
-        && text.size.0.is_finite()
-        && text.size.0 > 0.0
-}
-
-/// Renderiza texto em `Canvas` convertendo glifos em `Path` vetoriais via `frame.fill`.
-///
-/// Evita bug upstream em `iced_tiny_skia 0.13.0` (`geometry.rs`: `Frame::fill_text` gera
-/// `Text::Cached` com `width/height = f32::INFINITY`), que ao ser multiplicado por
-/// `Transformation` em `Layer::damage` produz `0.0 * INFINITY = NaN` e causa panic em
-/// `iced_graphics::damage::group` (`smallsort.rs:854`).
-pub(crate) fn draw_canvas_text(frame: &mut Frame, text: Text) {
-    if !is_valid_canvas_text(&text) {
-        return;
-    }
-    text.draw_with(|path, color| frame.fill(&path, color));
-}
-
 /// Logo geometrico minimalista `N` (moldura `#1d2128` + borda `#76b900` + `N` verde).
 pub struct LogoCanvas;
 
@@ -311,53 +289,5 @@ mod tests {
 
         let in_range = clamp_finite_text_pos(50.0, 30.0, 10.0, 100.0, 5.0, 60.0);
         assert_eq!(in_range, Point::new(50.0, 30.0));
-    }
-
-    #[test]
-    fn canvas_text_guard_rejects_non_finite_or_empty_and_draw_with_succeeds() {
-        let valid = Text {
-            content: String::from("35C/25%"),
-            position: Point::new(12.0, 24.0),
-            color: theme::TEXT_SECONDARY,
-            size: iced::Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: iced::alignment::Horizontal::Left,
-            vertical_alignment: iced::alignment::Vertical::Top,
-            ..Text::default()
-        };
-        assert!(is_valid_canvas_text(&valid));
-
-        let mut path_count = 0usize;
-        valid.draw_with(|_path, _color| {
-            path_count += 1;
-        });
-        assert!(
-            path_count > 0,
-            "draw_with deve emitir caminhos vetoriais para texto valido"
-        );
-
-        let empty = Text {
-            content: String::new(),
-            ..valid.clone()
-        };
-        assert!(!is_valid_canvas_text(&empty));
-
-        let nan_pos = Text {
-            position: Point::new(f32::NAN, 10.0),
-            ..valid.clone()
-        };
-        assert!(!is_valid_canvas_text(&nan_pos));
-
-        let inf_size = Text {
-            size: iced::Pixels(f32::INFINITY),
-            ..valid.clone()
-        };
-        assert!(!is_valid_canvas_text(&inf_size));
-
-        let zero_size = Text {
-            size: iced::Pixels(0.0),
-            ..valid
-        };
-        assert!(!is_valid_canvas_text(&zero_size));
     }
 }

@@ -4,7 +4,7 @@ use crate::app::NvPanelApp;
 use crate::state::Message;
 use crate::theme::{self, BadgeTone};
 use crate::views::status_badge;
-use crate::widgets::{clamp_finite_text_pos, draw_canvas_text, estimate_mono_text_width};
+use crate::widgets::{clamp_finite_text_pos, estimate_mono_text_width};
 use iced::alignment;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke, Text};
@@ -126,23 +126,20 @@ impl canvas::Program<Message> for MonitorDiagramCanvas<'_> {
                     (start_y + card_h - theme::TEXT_BODY - 4.0)
                         .min(bounds.height - theme::TEXT_BODY - 1.0),
                 );
-                draw_canvas_text(
-                    frame,
-                    Text {
-                        content: title,
-                        position: title_pos,
-                        color: if selected {
-                            theme::ACCENT_NV
-                        } else {
-                            theme::TEXT_PRIMARY
-                        },
-                        size: Pixels(theme::TEXT_BODY),
-                        font: theme::font_mono_semibold(),
-                        horizontal_alignment: alignment::Horizontal::Left,
-                        vertical_alignment: alignment::Vertical::Top,
-                        ..Text::default()
+                frame.fill_text(Text {
+                    content: title,
+                    position: title_pos,
+                    color: if selected {
+                        theme::ACCENT_NV
+                    } else {
+                        theme::TEXT_PRIMARY
                     },
-                );
+                    size: Pixels(theme::TEXT_BODY),
+                    font: theme::font_mono_semibold(),
+                    horizontal_alignment: alignment::Horizontal::Left,
+                    vertical_alignment: alignment::Vertical::Top,
+                    ..Text::default()
+                });
                 let sub_w = estimate_mono_text_width(&mode_str, theme::TEXT_MICRO)
                     .min((card_w - 12.0).max(0.0));
                 let sub_pos = clamp_finite_text_pos(
@@ -154,19 +151,16 @@ impl canvas::Program<Message> for MonitorDiagramCanvas<'_> {
                     (start_y + card_h - theme::TEXT_MICRO - 4.0)
                         .min(bounds.height - theme::TEXT_MICRO - 1.0),
                 );
-                draw_canvas_text(
-                    frame,
-                    Text {
-                        content: mode_str,
-                        position: sub_pos,
-                        color: theme::TEXT_SECONDARY,
-                        size: Pixels(theme::TEXT_MICRO),
-                        font: theme::font_mono(),
-                        horizontal_alignment: alignment::Horizontal::Left,
-                        vertical_alignment: alignment::Vertical::Top,
-                        ..Text::default()
-                    },
-                );
+                frame.fill_text(Text {
+                    content: mode_str,
+                    position: sub_pos,
+                    color: theme::TEXT_SECONDARY,
+                    size: Pixels(theme::TEXT_MICRO),
+                    font: theme::font_mono(),
+                    horizontal_alignment: alignment::Horizontal::Left,
+                    vertical_alignment: alignment::Vertical::Top,
+                    ..Text::default()
+                });
             }
 
             frame.stroke(

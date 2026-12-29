@@ -4,8 +4,7 @@
 use crate::state::Message;
 use crate::theme;
 use crate::widgets::{
-    clamp_finite_text_pos, draw_canvas_text, estimate_mono_text_width, inner_plot_rect,
-    map_to_plot, unmap_from_plot,
+    clamp_finite_text_pos, estimate_mono_text_width, inner_plot_rect, map_to_plot, unmap_from_plot,
 };
 use iced::alignment;
 use iced::event;
@@ -204,19 +203,16 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
                     plot.y + 4.0,
                     bounds.height - theme::TEXT_BODY - 4.0,
                 );
-                draw_canvas_text(
-                    frame,
-                    Text {
-                        content: String::from(msg),
-                        position: msg_pos,
-                        color: theme::TEXT_MUTED,
-                        size: Pixels(theme::TEXT_BODY),
-                        font: theme::font_ui(),
-                        horizontal_alignment: alignment::Horizontal::Left,
-                        vertical_alignment: alignment::Vertical::Top,
-                        ..Text::default()
-                    },
-                );
+                frame.fill_text(Text {
+                    content: String::from(msg),
+                    position: msg_pos,
+                    color: theme::TEXT_MUTED,
+                    size: Pixels(theme::TEXT_BODY),
+                    font: theme::font_ui(),
+                    horizontal_alignment: alignment::Horizontal::Left,
+                    vertical_alignment: alignment::Vertical::Top,
+                    ..Text::default()
+                });
                 return;
             };
 
@@ -275,19 +271,16 @@ fn draw_vf_grid(frame: &mut Frame, plot: Rectangle, bounds: Size, cb: &VfChartBo
             0.0,
             max_tick_y,
         );
-        draw_canvas_text(
-            frame,
-            Text {
-                content: y_label,
-                position: y_pos,
-                color: theme::TEXT_MUTED,
-                size: Pixels(theme::TEXT_MICRO),
-                font: theme::font_mono(),
-                horizontal_alignment: alignment::Horizontal::Left,
-                vertical_alignment: alignment::Vertical::Top,
-                ..Text::default()
-            },
-        );
+        frame.fill_text(Text {
+            content: y_label,
+            position: y_pos,
+            color: theme::TEXT_MUTED,
+            size: Pixels(theme::TEXT_MICRO),
+            font: theme::font_mono(),
+            horizontal_alignment: alignment::Horizontal::Left,
+            vertical_alignment: alignment::Vertical::Top,
+            ..Text::default()
+        });
 
         let mv = cb.min_mv + (cb.max_mv - cb.min_mv) * t;
         let x = plot.x + plot.width * t;
@@ -307,19 +300,16 @@ fn draw_vf_grid(frame: &mut Frame, plot: Rectangle, bounds: Size, cb: &VfChartBo
             0.0,
             max_tick_y,
         );
-        draw_canvas_text(
-            frame,
-            Text {
-                content: x_label,
-                position: x_pos,
-                color: theme::TEXT_MUTED,
-                size: Pixels(theme::TEXT_MICRO),
-                font: theme::font_mono(),
-                horizontal_alignment: alignment::Horizontal::Left,
-                vertical_alignment: alignment::Vertical::Top,
-                ..Text::default()
-            },
-        );
+        frame.fill_text(Text {
+            content: x_label,
+            position: x_pos,
+            color: theme::TEXT_MUTED,
+            size: Pixels(theme::TEXT_MICRO),
+            font: theme::font_mono(),
+            horizontal_alignment: alignment::Horizontal::Left,
+            vertical_alignment: alignment::Vertical::Top,
+            ..Text::default()
+        });
     }
 }
 
@@ -474,19 +464,16 @@ fn draw_vf_crosshair(
         0.0,
         bounds.height - theme::TEXT_MICRO - 1.0,
     );
-    draw_canvas_text(
-        frame,
-        Text {
-            content: tip_text,
-            position: tip_text_pos,
-            color: theme::TEXT_PRIMARY,
-            size: Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Left,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        },
-    );
+    frame.fill_text(Text {
+        content: tip_text,
+        position: tip_text_pos,
+        color: theme::TEXT_PRIMARY,
+        size: Pixels(theme::TEXT_MICRO),
+        font: theme::font_mono(),
+        horizontal_alignment: alignment::Horizontal::Left,
+        vertical_alignment: alignment::Vertical::Top,
+        ..Text::default()
+    });
 }
 
 #[cfg(test)]
