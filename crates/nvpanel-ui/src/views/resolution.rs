@@ -262,21 +262,12 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         }
     }
 
-    let gs_cmd = GamescopeConfig {
-        enabled: true,
-        width: sel_mode.map(|m| m.width).unwrap_or(1280),
-        height: sel_mode.map(|m| m.height).unwrap_or(1024),
-        output_width: 1920,
-        output_height: 1080,
-        refresh_hz: sel_mode
-            .map(|m| (f64::from(m.refresh_mhz) / 1000.0).round() as u32)
-            .unwrap_or(180),
-        stretch: true,
-    }
-    .format_command("%command%")
-    .unwrap_or_else(|_| {
-        String::from("gamescope -w 1280 -h 1024 -W 1920 -H 1080 -S stretch -r 180 -- %command%")
-    });
+    let gs_cmd = build_resolution_gamescope_command(
+        &app.custom_mode_form,
+        &output.name,
+        sel_mode.copied(),
+        preferred_res,
+    );
 
     let right_col = column![
         column![
@@ -359,6 +350,49 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     .spacing(14)
     .width(Length::Fill)
     .into()
+}
+
+fn build_resolution_gamescope_command(
+    custom_form: &crate::state::CustomModeForm,
+    output_name: &str,
+    sel_mode: Option<&DisplayModeInfo>,
+    preferred_res: Option<(u32, u32)>,
+) -> String {
+    let (output_width, output_height) = preferred_res
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .unwrap_or((1920, 1080));
+    let custom_dims = if custom_form.expanded {
+        custom_form.build_request(output_name).ok().map(|req| {
+            let hz = ((u64::from(req.refresh_mhz) + 500) / 1000) as u32;
+            (req.width, req.height, hz)
+        })
+    } else {
+        None
+    };
+    let (width, height, refresh_hz) = custom_dims.unwrap_or_else(|| {
+        (
+            sel_mode.map(|m| m.width).unwrap_or(1280),
+            sel_mode.map(|m| m.height).unwrap_or(1024),
+            sel_mode
+                .map(|m| ((u64::from(m.refresh_mhz) + 500) / 1000) as u32)
+                .unwrap_or(180),
+        )
+    });
+    GamescopeConfig {
+        enabled: true,
+        width,
+        height,
+        output_width,
+        output_height,
+        refresh_hz,
+        stretch: true,
+    }
+    .format_command("%command%")
+    .unwrap_or_else(|_| {
+        format!(
+            "gamescope -w 1280 -h 1024 -W {output_width} -H {output_height} -S stretch -r 180 -- %command%"
+        )
+    })
 }
 
 /// Mapeia cada modo ordenado por `mode.id` numerico para seu indice 0-based
@@ -516,5 +550,40 @@ mod tests {
         ];
         let ordered = sort_display_modes(&modes);
         assert_eq!(custom_mode_indices(&ordered), vec![None, Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn resolution_gamescope_command_uses_native_output_and_reflects_expanded_custom_inputs() {
+        let mut form = crate::state::CustomModeForm {
+            expanded: false,
+            width: String::from("1280"),
+            height: String::from("1080"),
+            refresh_hz: String::from("170"),
+            timing: TimingChoice::Reduced,
+        };
+        let sel = DisplayModeInfo {
+            id: String::from("2"),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 179_999,
+            is_current: true,
+            is_preferred: false,
+            is_custom: false,
+        };
+
+        let closed =
+            build_resolution_gamescope_command(&form, "DP-1", Some(&sel), Some((2560, 1440)));
+        assert_eq!(
+            closed,
+            "gamescope -w 1920 -h 1080 -W 2560 -H 1440 -S stretch -r 180 -- %command%"
+        );
+
+        form.expanded = true;
+        let open =
+            build_resolution_gamescope_command(&form, "DP-1", Some(&sel), Some((1920, 1080)));
+        assert_eq!(
+            open,
+            "gamescope -w 1280 -h 1080 -W 1920 -H 1080 -S stretch -r 170 -- %command%"
+        );
     }
 }
