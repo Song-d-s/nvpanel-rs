@@ -6,6 +6,4 @@ Branch: `fix/audit-p1-security-ui-canvas` (PR #3)
 ## Resumo das Alteracoes
 
 - **`.github/workflows/gemini-code-review.yml`**:
-  - Adicionado workflow `"Gemini Code Review"` acionado em `pull_request` (`opened`, `synchronize`, `ready_for_review`) usando `petarzarkov/gemini-code-review-action@v1.1.3`.
-  - Configurado com `model: gemini-2.5-flash`, `timeout-minutes: 10`, `language: Brazilian Portuguese`, `enable_conversation_context: true`, `skip_draft_prs: true` e exclusoes para workspace Rust (`Cargo.lock`, `target/**`, `*.md`, assets, headers vendorizados e arquivos gerados).
-  - Aplicadas permissoes minimas (`contents: read`, `pull-requests: write`), `concurrency` por numero do PR com `cancel-in-progress: true` e bloqueio de forks e drafts no `if:` do job.
+  - Adicionado e testado no PR #3 (`d481fbc`, `787c05c`), mas removido a pedido do usuario apos limites do Free Tier / lentidao do fallback hunk a hunk no GitHub Actions. A revisao segue exclusivamente local via skill `open-code-review-delegate` (`ocr delegate`).
