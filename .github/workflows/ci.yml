@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Build, Lint, and Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            clang \
+            dbus \
+            desktop-file-utils \
+            libclang-dev \
+            liblcms2-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            lld \
+            llvm-dev \
+            pkg-config \
+            python3 \
+            ripgrep
+          if [ ! -e /usr/lib/liblcms2.so.2 ] && [ -e /usr/lib/x86_64-linux-gnu/liblcms2.so.2 ]; then
+            sudo ln -s /usr/lib/x86_64-linux-gnu/liblcms2.so.2 /usr/lib/liblcms2.so.2
+          fi
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run CI gate script
+        run: |
+          chmod +x scripts/ci-check.sh
+          ./scripts/ci-check.sh

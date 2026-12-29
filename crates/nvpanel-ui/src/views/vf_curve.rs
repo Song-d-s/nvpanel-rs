@@ -12,6 +12,8 @@ use nvpanel_core::{
     VF_PASCAL_CLOCK_STEP_KHZ,
 };
 
+pub(crate) const VF_READONLY_NOTICE: &str = "Escrita da curva V/F desabilitada pelo daemon em execucao (vf_write_validated = false). Leitura e inspecao NvAPI permanecem disponiveis.";
+
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     if let ServiceStatus::Offline(err) = &app.daemon_status {
         return offline_service_banner(
@@ -34,7 +36,7 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             container(
                 row![
                     status_badge("Somente Leitura", BadgeTone::Warning),
-                    text("VF_WRITE_VALIDATED=false: leitura NvAPI real ativa, mas escrita travada ate validacao empirica como root na GTX 1060.")
+                    text(VF_READONLY_NOTICE)
                         .font(theme::font_ui())
                         .size(theme::TEXT_LABEL)
                         .color(theme::TEXT_PRIMARY)
@@ -424,4 +426,18 @@ pub(crate) fn build_reachable_range_hint(app: &NvPanelApp) -> String {
         min_uv / 1_000,
         max_uv.div_ceil(1_000)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VF_READONLY_NOTICE;
+
+    #[test]
+    fn vf_readonly_notice_is_neutral_and_hardware_agnostic() {
+        assert!(VF_READONLY_NOTICE.contains("vf_write_validated = false"));
+        assert!(!VF_READONLY_NOTICE.to_ascii_lowercase().contains("1060"));
+        assert!(!VF_READONLY_NOTICE.to_ascii_lowercase().contains("empiric"));
+        assert!(!VF_READONLY_NOTICE.contains('\u{2013}'));
+        assert!(!VF_READONLY_NOTICE.contains('\u{2014}'));
+    }
 }
