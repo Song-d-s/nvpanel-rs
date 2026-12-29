@@ -4,6 +4,7 @@ use crate::app::NvPanelApp;
 use crate::state::Message;
 use crate::theme::{self, BadgeTone};
 use crate::views::status_badge;
+use crate::widgets::{clamp_finite_text_pos, estimate_mono_text_width};
 use iced::alignment;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke, Text};
@@ -33,6 +34,14 @@ impl canvas::Program<Message> for MonitorDiagramCanvas<'_> {
                 &Path::rectangle(Point::ORIGIN, bounds.size()),
                 theme::BG_APP,
             );
+
+            if !bounds.width.is_finite()
+                || !bounds.height.is_finite()
+                || bounds.width <= 0.0
+                || bounds.height <= 0.0
+            {
+                return;
+            }
 
             let visible: Vec<&DisplayOutputInfo> = self
                 .outputs
@@ -104,9 +113,22 @@ impl canvas::Program<Message> for MonitorDiagramCanvas<'_> {
                     })
                     .unwrap_or_else(|| String::from("Sem modo"));
 
+                // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
+                let title = format!("{} · {}", out.id, out.name);
+                let title_w = estimate_mono_text_width(&title, theme::TEXT_BODY)
+                    .min((card_w - 12.0).max(0.0));
+                let title_pos = clamp_finite_text_pos(
+                    x + (card_w - title_w) * 0.5,
+                    start_y + card_h * 0.36 - theme::TEXT_BODY * 0.55,
+                    x + 6.0,
+                    (x + card_w - 6.0).min(bounds.width - 4.0),
+                    start_y + 4.0,
+                    (start_y + card_h - theme::TEXT_BODY - 4.0)
+                        .min(bounds.height - theme::TEXT_BODY - 1.0),
+                );
                 frame.fill_text(Text {
-                    content: format!("{} · {}", out.id, out.name),
-                    position: Point::new(x + card_w * 0.5, start_y + card_h * 0.36),
+                    content: title,
+                    position: title_pos,
                     color: if selected {
                         theme::ACCENT_NV
                     } else {
@@ -114,18 +136,29 @@ impl canvas::Program<Message> for MonitorDiagramCanvas<'_> {
                     },
                     size: Pixels(theme::TEXT_BODY),
                     font: theme::font_mono_semibold(),
-                    horizontal_alignment: alignment::Horizontal::Center,
-                    vertical_alignment: alignment::Vertical::Center,
+                    horizontal_alignment: alignment::Horizontal::Left,
+                    vertical_alignment: alignment::Vertical::Top,
                     ..Text::default()
                 });
+                let sub_w = estimate_mono_text_width(&mode_str, theme::TEXT_MICRO)
+                    .min((card_w - 12.0).max(0.0));
+                let sub_pos = clamp_finite_text_pos(
+                    x + (card_w - sub_w) * 0.5,
+                    start_y + card_h * 0.68 - theme::TEXT_MICRO * 0.55,
+                    x + 6.0,
+                    (x + card_w - 6.0).min(bounds.width - 4.0),
+                    start_y + 4.0,
+                    (start_y + card_h - theme::TEXT_MICRO - 4.0)
+                        .min(bounds.height - theme::TEXT_MICRO - 1.0),
+                );
                 frame.fill_text(Text {
                     content: mode_str,
-                    position: Point::new(x + card_w * 0.5, start_y + card_h * 0.68),
+                    position: sub_pos,
                     color: theme::TEXT_SECONDARY,
                     size: Pixels(theme::TEXT_MICRO),
                     font: theme::font_mono(),
-                    horizontal_alignment: alignment::Horizontal::Center,
-                    vertical_alignment: alignment::Vertical::Center,
+                    horizontal_alignment: alignment::Horizontal::Left,
+                    vertical_alignment: alignment::Vertical::Top,
                     ..Text::default()
                 });
             }

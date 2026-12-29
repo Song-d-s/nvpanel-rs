@@ -3,7 +3,9 @@
 
 use crate::state::Message;
 use crate::theme;
-use crate::widgets::{inner_plot_rect, map_to_plot, unmap_from_plot};
+use crate::widgets::{
+    clamp_finite_text_pos, estimate_mono_text_width, inner_plot_rect, map_to_plot, unmap_from_plot,
+};
 use iced::alignment;
 use iced::event;
 use iced::mouse;
@@ -121,7 +123,7 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                 return;
             };
 
-            draw_fan_grid(frame, plot);
+            draw_fan_grid(frame, plot, bounds.size());
 
             let crit_x = map_to_plot(
                 f32::from(self.critical_temp_c.clamp(20, 100)),
@@ -251,14 +253,25 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                     Stroke::default().with_color(theme::BG_APP).with_width(1.5),
                 );
                 if let Some(p) = self.points.get(i) {
+                    // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
+                    let label = format!("{}C/{}%", p.temp_c, p.speed_percent);
+                    let est_w = estimate_mono_text_width(&label, theme::TEXT_MICRO);
+                    let label_pos = clamp_finite_text_pos(
+                        pt.x - est_w * 0.5,
+                        pt.y - theme::TEXT_MICRO - 8.0,
+                        plot.x + 2.0,
+                        plot.x + plot.width - est_w - 2.0,
+                        plot.y + 2.0,
+                        plot.y + plot.height - theme::TEXT_MICRO - 2.0,
+                    );
                     frame.fill_text(Text {
-                        content: format!("{}C/{}%", p.temp_c, p.speed_percent),
-                        position: Point::new(pt.x, (pt.y - 14.0).max(plot.y + 8.0)),
+                        content: label,
+                        position: label_pos,
                         color: theme::TEXT_SECONDARY,
                         size: Pixels(theme::TEXT_MICRO),
                         font: theme::font_mono(),
-                        horizontal_alignment: alignment::Horizontal::Center,
-                        vertical_alignment: alignment::Vertical::Center,
+                        horizontal_alignment: alignment::Horizontal::Left,
+                        vertical_alignment: alignment::Vertical::Top,
                         ..Text::default()
                     });
                 }
@@ -303,7 +316,8 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
     }
 }
 
-fn draw_fan_grid(frame: &mut Frame, plot: Rectangle) {
+fn draw_fan_grid(frame: &mut Frame, plot: Rectangle, bounds: Size) {
+    let max_tick_y = (bounds.height - theme::TEXT_MICRO - 1.0).max(0.0);
     for i in 0..=4 {
         let t = i as f32 / 4.0;
         let pct = t * 100.0;
@@ -314,14 +328,25 @@ fn draw_fan_grid(frame: &mut Frame, plot: Rectangle) {
                 .with_color(theme::CHART_GRID)
                 .with_width(1.0),
         );
+        // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
+        let y_label = format!("{pct:.0}%");
+        let y_est_w = estimate_mono_text_width(&y_label, theme::TEXT_MICRO);
+        let y_pos = clamp_finite_text_pos(
+            plot.x - 6.0 - y_est_w,
+            y - theme::TEXT_MICRO * 0.6,
+            2.0,
+            bounds.width - 4.0,
+            0.0,
+            max_tick_y,
+        );
         frame.fill_text(Text {
-            content: format!("{pct:.0}%"),
-            position: Point::new(plot.x - 6.0, y),
+            content: y_label,
+            position: y_pos,
             color: theme::TEXT_MUTED,
             size: Pixels(theme::TEXT_MICRO),
             font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Right,
-            vertical_alignment: alignment::Vertical::Center,
+            horizontal_alignment: alignment::Horizontal::Left,
+            vertical_alignment: alignment::Vertical::Top,
             ..Text::default()
         });
 
@@ -333,14 +358,24 @@ fn draw_fan_grid(frame: &mut Frame, plot: Rectangle) {
                 .with_color(theme::CHART_GRID)
                 .with_width(1.0),
         );
+        let x_label = format!("{deg:.0} C");
+        let x_est_w = estimate_mono_text_width(&x_label, theme::TEXT_MICRO);
+        let x_pos = clamp_finite_text_pos(
+            x - x_est_w * 0.5,
+            plot.y + plot.height + 6.0,
+            2.0,
+            bounds.width - x_est_w - 2.0,
+            0.0,
+            max_tick_y,
+        );
         frame.fill_text(Text {
-            content: format!("{deg:.0} C"),
-            position: Point::new(x, plot.y + plot.height + 12.0),
+            content: x_label,
+            position: x_pos,
             color: theme::TEXT_MUTED,
             size: Pixels(theme::TEXT_MICRO),
             font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Center,
-            vertical_alignment: alignment::Vertical::Center,
+            horizontal_alignment: alignment::Horizontal::Left,
+            vertical_alignment: alignment::Vertical::Top,
             ..Text::default()
         });
     }

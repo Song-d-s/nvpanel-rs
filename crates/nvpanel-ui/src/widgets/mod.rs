@@ -121,13 +121,57 @@ pub fn unmap_from_plot(
 pub fn inner_plot_rect(bounds: Size) -> Option<Rectangle> {
     let width = bounds.width - PAD_LEFT - PAD_RIGHT;
     let height = bounds.height - PAD_TOP - PAD_BOTTOM;
-    if width < 24.0 || height < 24.0 {
+    if !width.is_finite() || !height.is_finite() || width < 24.0 || height < 24.0 {
         return None;
     }
     Some(Rectangle::new(
         Point::new(PAD_LEFT, PAD_TOP),
         Size::new(width, height),
     ))
+}
+
+/// Estima largura em pixels de texto monoespacado para posicionamento manual
+/// com `Horizontal::Left` e `Vertical::Top`.
+pub(crate) fn estimate_mono_text_width(text: &str, font_size: f32) -> f32 {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
+    text.chars().count() as f32 * font_size * 0.62
+}
+
+/// Sanitiza e limita coordenadas locais de texto para evitar `NaN`/`Inf`
+/// no fallback `tiny-skia` (sempre usado com `Horizontal::Left` e `Vertical::Top`).
+pub(crate) fn clamp_finite_text_pos(
+    x: f32,
+    y: f32,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Point {
+    let lo_x = if min_x.is_finite() {
+        min_x.max(0.0)
+    } else {
+        0.0
+    };
+    let hi_x = if max_x.is_finite() {
+        max_x.max(lo_x)
+    } else {
+        lo_x
+    };
+    let lo_y = if min_y.is_finite() {
+        min_y.max(0.0)
+    } else {
+        0.0
+    };
+    let hi_y = if max_y.is_finite() {
+        max_y.max(lo_y)
+    } else {
+        lo_y
+    };
+    let safe_x = if x.is_finite() { x } else { lo_x }.clamp(lo_x, hi_x);
+    let safe_y = if y.is_finite() { y } else { lo_y }.clamp(lo_y, hi_y);
+    Point::new(safe_x, safe_y)
 }
 
 /// Logo geometrico minimalista `N` (moldura `#1d2128` + borda `#76b900` + `N` verde).
@@ -232,5 +276,18 @@ mod tests {
             map_to_plot(100.0, 100.0, 0.0, 100.0, 0.0, 100.0, plot),
             Point::new(110.0, 20.0)
         );
+    }
+
+    #[test]
+    fn clamp_finite_text_pos_and_inner_plot_rect_reject_nan_and_inf() {
+        assert!(inner_plot_rect(Size::new(f32::NAN, 200.0)).is_none());
+        assert!(inner_plot_rect(Size::new(300.0, f32::INFINITY)).is_none());
+
+        let pos = clamp_finite_text_pos(f32::NAN, f32::INFINITY, -10.0, 100.0, 4.0, 2.0);
+        assert!(pos.x.is_finite() && pos.y.is_finite());
+        assert_eq!(pos, Point::new(0.0, 4.0));
+
+        let in_range = clamp_finite_text_pos(50.0, 30.0, 10.0, 100.0, 5.0, 60.0);
+        assert_eq!(in_range, Point::new(50.0, 30.0));
     }
 }

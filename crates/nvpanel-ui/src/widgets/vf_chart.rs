@@ -3,7 +3,9 @@
 
 use crate::state::Message;
 use crate::theme;
-use crate::widgets::{inner_plot_rect, map_to_plot, unmap_from_plot};
+use crate::widgets::{
+    clamp_finite_text_pos, estimate_mono_text_width, inner_plot_rect, map_to_plot, unmap_from_plot,
+};
 use iced::alignment;
 use iced::event;
 use iced::mouse;
@@ -190,20 +192,31 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
                 return;
             };
             let Some(cb) = vf_chart_bounds(self.points, self.staged_offsets) else {
+                // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
+                let msg = "Nenhum ponto V/F lido via NvAPI.";
+                let est_w = (msg.chars().count() as f32 * theme::TEXT_BODY * 0.56).min(plot.width);
+                let msg_pos = clamp_finite_text_pos(
+                    plot.x + (plot.width - est_w) * 0.5,
+                    plot.y + (plot.height - theme::TEXT_BODY) * 0.5,
+                    plot.x + 4.0,
+                    bounds.width - est_w - 4.0,
+                    plot.y + 4.0,
+                    bounds.height - theme::TEXT_BODY - 4.0,
+                );
                 frame.fill_text(Text {
-                    content: String::from("Nenhum ponto V/F lido via NvAPI."),
-                    position: Point::new(plot.x + plot.width * 0.5, plot.y + plot.height * 0.5),
+                    content: String::from(msg),
+                    position: msg_pos,
                     color: theme::TEXT_MUTED,
                     size: Pixels(theme::TEXT_BODY),
                     font: theme::font_ui(),
-                    horizontal_alignment: alignment::Horizontal::Center,
-                    vertical_alignment: alignment::Vertical::Center,
+                    horizontal_alignment: alignment::Horizontal::Left,
+                    vertical_alignment: alignment::Vertical::Top,
                     ..Text::default()
                 });
                 return;
             };
 
-            draw_vf_grid(frame, plot, &cb);
+            draw_vf_grid(frame, plot, bounds.size(), &cb);
             draw_vf_curves(
                 frame,
                 plot,
@@ -230,12 +243,13 @@ impl canvas::Program<Message> for InteractiveVfCurveChart<'_> {
         };
 
         let mut overlay = Frame::new(renderer, bounds.size());
-        draw_vf_crosshair(&mut overlay, plot, &cb, pos);
+        draw_vf_crosshair(&mut overlay, plot, bounds.size(), &cb, pos);
         vec![base_geom, overlay.into_geometry()]
     }
 }
 
-fn draw_vf_grid(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds) {
+fn draw_vf_grid(frame: &mut Frame, plot: Rectangle, bounds: Size, cb: &VfChartBounds) {
+    let max_tick_y = (bounds.height - theme::TEXT_MICRO - 1.0).max(0.0);
     for i in 0..=4 {
         let t = i as f32 / 4.0;
         let mhz = cb.min_mhz + (cb.max_mhz - cb.min_mhz) * t;
@@ -246,14 +260,25 @@ fn draw_vf_grid(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds) {
                 .with_color(theme::CHART_GRID)
                 .with_width(1.0),
         );
+        // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
+        let y_label = format!("{mhz:.0}");
+        let y_est_w = estimate_mono_text_width(&y_label, theme::TEXT_MICRO);
+        let y_pos = clamp_finite_text_pos(
+            plot.x - 6.0 - y_est_w,
+            y - theme::TEXT_MICRO * 0.6,
+            2.0,
+            bounds.width - 4.0,
+            0.0,
+            max_tick_y,
+        );
         frame.fill_text(Text {
-            content: format!("{mhz:.0}"),
-            position: Point::new(plot.x - 6.0, y),
+            content: y_label,
+            position: y_pos,
             color: theme::TEXT_MUTED,
             size: Pixels(theme::TEXT_MICRO),
             font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Right,
-            vertical_alignment: alignment::Vertical::Center,
+            horizontal_alignment: alignment::Horizontal::Left,
+            vertical_alignment: alignment::Vertical::Top,
             ..Text::default()
         });
 
@@ -265,14 +290,24 @@ fn draw_vf_grid(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds) {
                 .with_color(theme::CHART_GRID)
                 .with_width(1.0),
         );
+        let x_label = format!("{mv:.0} mV");
+        let x_est_w = estimate_mono_text_width(&x_label, theme::TEXT_MICRO);
+        let x_pos = clamp_finite_text_pos(
+            x - x_est_w * 0.5,
+            plot.y + plot.height + 6.0,
+            2.0,
+            bounds.width - x_est_w - 2.0,
+            0.0,
+            max_tick_y,
+        );
         frame.fill_text(Text {
-            content: format!("{mv:.0} mV"),
-            position: Point::new(x, plot.y + plot.height + 12.0),
+            content: x_label,
+            position: x_pos,
             color: theme::TEXT_MUTED,
             size: Pixels(theme::TEXT_MICRO),
             font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Center,
-            vertical_alignment: alignment::Vertical::Center,
+            horizontal_alignment: alignment::Horizontal::Left,
+            vertical_alignment: alignment::Vertical::Top,
             ..Text::default()
         });
     }
@@ -375,7 +410,13 @@ fn draw_vf_curves(
     }
 }
 
-fn draw_vf_crosshair(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds, pos: Point) {
+fn draw_vf_crosshair(
+    frame: &mut Frame,
+    plot: Rectangle,
+    bounds: Size,
+    cb: &VfChartBounds,
+    pos: Point,
+) {
     frame.stroke(
         &Path::line(
             Point::new(pos.x, plot.y),
@@ -393,12 +434,19 @@ fn draw_vf_crosshair(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds, pos
     );
     let (mv, mhz) = unmap_from_plot(pos, cb.min_mv, cb.max_mv, cb.min_mhz, cb.max_mhz, plot);
     let tip_text = format!("{mv:.0} mV | {mhz:.0} MHz");
-    let tip_w = 136.0;
-    let tip_x = (pos.x + 10.0).min(plot.x + plot.width - tip_w);
-    let tip_y = (pos.y - 26.0).max(plot.y + 4.0);
+    let tip_w = 136.0_f32.min(plot.width.max(24.0));
+    let tip_h = 20.0;
+    let tip_origin = clamp_finite_text_pos(
+        pos.x + 10.0,
+        pos.y - 26.0,
+        plot.x + 2.0,
+        plot.x + plot.width - tip_w - 2.0,
+        plot.y + 2.0,
+        plot.y + plot.height - tip_h - 2.0,
+    );
     let tip_box = Path::rounded_rectangle(
-        Point::new(tip_x, tip_y),
-        Size::new(tip_w, 20.0),
+        tip_origin,
+        Size::new(tip_w, tip_h),
         theme::RADIUS_COMPACT.into(),
     );
     frame.fill(&tip_box, theme::BG_PANEL);
@@ -408,13 +456,22 @@ fn draw_vf_crosshair(frame: &mut Frame, plot: Rectangle, cb: &VfChartBounds, pos
             .with_color(theme::BORDER_STRONG)
             .with_width(1.0),
     );
+    let tip_text_pos = clamp_finite_text_pos(
+        tip_origin.x + 6.0,
+        tip_origin.y + (tip_h - theme::TEXT_MICRO) * 0.5,
+        0.0,
+        bounds.width - 4.0,
+        0.0,
+        bounds.height - theme::TEXT_MICRO - 1.0,
+    );
     frame.fill_text(Text {
         content: tip_text,
-        position: Point::new(tip_x + 6.0, tip_y + 10.0),
+        position: tip_text_pos,
         color: theme::TEXT_PRIMARY,
         size: Pixels(theme::TEXT_MICRO),
         font: theme::font_mono(),
-        vertical_alignment: alignment::Vertical::Center,
+        horizontal_alignment: alignment::Horizontal::Left,
+        vertical_alignment: alignment::Vertical::Top,
         ..Text::default()
     });
 }
