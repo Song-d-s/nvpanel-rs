@@ -66,6 +66,32 @@ fn ensure_private_diagnostics_dir(dir: &Path) -> Result<(), String> {
         ));
     }
 
+    if let Some(parent) = dir.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(parent_meta) => {
+                if parent_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "diretorio pai de diagnostico nao pode ser symlink: {}",
+                        parent.display()
+                    ));
+                }
+                if !parent_meta.file_type().is_dir() {
+                    return Err(format!(
+                        "caminho pai de diagnostico existe mas nao e um diretorio: {}",
+                        parent.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "falha ao inspecionar diretorio pai '{}': {err}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -82,16 +108,6 @@ fn ensure_private_diagnostics_dir(dir: &Path) -> Result<(), String> {
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent() {
-                if let Ok(parent_meta) = fs::symlink_metadata(parent) {
-                    if parent_meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "diretorio pai de diagnostico nao pode ser symlink: {}",
-                            parent.display()
-                        ));
-                    }
-                }
-            }
             let mut builder = DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -1072,6 +1088,60 @@ mod tests {
             symlink(&real_target_dir, &symlink_dir).unwrap();
             assert!(write_diagnostics_file_exclusive(&symlink_dir, "ok.txt", "dados").is_err());
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_diagnostics_dir_rejects_symlink_parent_even_when_diagnostics_exists() {
+        let root = make_test_root("parent-symlink-existing");
+        let external_nvpanel = root.join("external-nvpanel");
+        let external_diag = external_nvpanel.join("diagnostics");
+        fs::create_dir_all(&external_diag).unwrap();
+
+        let xdg_root = root.join("xdg-data");
+        fs::create_dir_all(&xdg_root).unwrap();
+        let symlinked_nvpanel = xdg_root.join("nvpanel");
+        symlink(&external_nvpanel, &symlinked_nvpanel).unwrap();
+
+        let diag_dir = symlinked_nvpanel.join("diagnostics");
+        let err = write_diagnostics_file_exclusive(&diag_dir, "report.txt", "segredo").unwrap_err();
+        assert!(
+            err.contains("pai"),
+            "esperado erro apontando diretorio pai symlink, obtido: {err}"
+        );
+        assert!(!external_diag.join("report.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_diagnostics_accepts_legitimate_symlinked_xdg_data_home() {
+        let root = make_test_root("xdg-symlink-ok");
+        let real_xdg = root.join("real-xdg-data");
+        fs::create_dir_all(&real_xdg).unwrap();
+
+        let symlink_xdg = root.join("xdg-data-link");
+        symlink(&real_xdg, &symlink_xdg).unwrap();
+
+        let diag_dir =
+            resolve_diagnostics_dir_from_env(Some(symlink_xdg.as_os_str()), None, None).unwrap();
+        let first = export_diagnostics_to_dir(&diag_dir, 1_700_000_001, "relatorio-a").unwrap();
+        let second = export_diagnostics_to_dir(&diag_dir, 1_700_000_001, "relatorio-b").unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "relatorio-a");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "relatorio-b");
+        let dir_mode = fs::symlink_metadata(&diag_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::symlink_metadata(&first).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
 
         let _ = fs::remove_dir_all(&root);
     }
