@@ -146,6 +146,14 @@ pub struct NvPanelApp {
 impl NvPanelApp {
     pub fn new() -> (Self, Task<Message>) {
         let mut app = Self::new_headless();
+        if let Some(screen) = std::env::var("NVPANEL_START_SCREEN")
+            .ok()
+            .as_deref()
+            .and_then(parse_start_screen)
+        {
+            app.active_screen = screen;
+            app.expanded_categories.insert(screen.category());
+        }
         let tasks = Task::batch([
             app.fetch_daemon_snapshot_task(),
             app.fetch_kde_snapshot_task(),
@@ -318,6 +326,22 @@ impl NvPanelApp {
         let t = self.telemetry.as_ref()?;
         (t.temp_min_limit_c > 0 && t.temp_max_limit_c > t.temp_min_limit_c)
             .then_some((t.temp_min_limit_c, t.temp_max_limit_c))
+    }
+}
+
+pub(crate) fn parse_start_screen(raw: &str) -> Option<Screen> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "overview" => Some(Screen::Overview),
+        "realtime" => Some(Screen::Realtime),
+        "clocks" | "clocks_power" => Some(Screen::ClocksPower),
+        "vf" | "vf_curve" => Some(Screen::VfCurve),
+        "fan" | "fan_control" => Some(Screen::FanControl),
+        "resolution" => Some(Screen::Resolution),
+        "color" | "desktop_color" => Some(Screen::DesktopColor),
+        "3d" | "manage_3d" => Some(Screen::Manage3d),
+        "profiles" | "app_profiles" => Some(Screen::AppProfiles),
+        "logs" | "daemon_logs" => Some(Screen::DaemonLogs),
+        _ => None,
     }
 }
 
@@ -3613,5 +3637,27 @@ mod tests {
             app.staged.display.selected_mode_id, "1",
             "remover modo customizado deve limpar selecao staged de modo custom para evitar ID deslocado"
         );
+    }
+
+    #[test]
+    fn parse_start_screen_supports_known_aliases_and_ignores_unknown() {
+        assert_eq!(parse_start_screen("realtime"), Some(Screen::Realtime));
+        assert_eq!(parse_start_screen(" VF "), Some(Screen::VfCurve));
+        assert_eq!(parse_start_screen("vf_curve"), Some(Screen::VfCurve));
+        assert_eq!(parse_start_screen("fan"), Some(Screen::FanControl));
+        assert_eq!(parse_start_screen("fan_control"), Some(Screen::FanControl));
+        assert_eq!(parse_start_screen("resolution"), Some(Screen::Resolution));
+        assert_eq!(parse_start_screen("color"), Some(Screen::DesktopColor));
+        assert_eq!(
+            parse_start_screen("desktop_color"),
+            Some(Screen::DesktopColor)
+        );
+        assert_eq!(parse_start_screen("overview"), Some(Screen::Overview));
+        assert_eq!(parse_start_screen("clocks"), Some(Screen::ClocksPower));
+        assert_eq!(parse_start_screen("3d"), Some(Screen::Manage3d));
+        assert_eq!(parse_start_screen("profiles"), Some(Screen::AppProfiles));
+        assert_eq!(parse_start_screen("logs"), Some(Screen::DaemonLogs));
+        assert_eq!(parse_start_screen(""), None);
+        assert_eq!(parse_start_screen("invalida"), None);
     }
 }

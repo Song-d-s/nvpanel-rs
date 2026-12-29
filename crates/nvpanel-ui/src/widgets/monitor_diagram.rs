@@ -1,17 +1,18 @@
-//! Diagrama flat dos monitores conectados (Tela 6) com `canvas::Cache`.
+//! Diagrama flat dos monitores conectados (Tela 6) com silhueta vetorial e rotulos nativos.
 
 use crate::app::NvPanelApp;
 use crate::state::Message;
 use crate::theme::{self, BadgeTone};
 use crate::views::status_badge;
-use crate::widgets::{clamp_finite_text_pos, estimate_mono_text_width};
-use iced::alignment;
+use crate::widgets::canvas_frame_size_for_bounds;
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Geometry, Path, Stroke};
 use iced::widget::{button, column, container, row, text, Space};
-use iced::{Alignment, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 use nvpanel_core::DisplayOutputInfo;
 
+/// Canvas vetorial puro de silhuetas de monitores (mantido sem texto interno para
+/// compatibilidade com `tiny-skia` e `wgpu`).
 pub struct MonitorDiagramCanvas<'a> {
     pub outputs: &'a [DisplayOutputInfo],
     pub selected_output: Option<&'a str>,
@@ -29,165 +30,152 @@ impl canvas::Program<Message> for MonitorDiagramCanvas<'_> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
-            frame.fill(
-                &Path::rectangle(Point::ORIGIN, bounds.size()),
-                theme::BG_APP,
-            );
-
-            if !bounds.width.is_finite()
-                || !bounds.height.is_finite()
-                || bounds.width <= 0.0
-                || bounds.height <= 0.0
-            {
-                return;
-            }
-
-            let visible: Vec<&DisplayOutputInfo> = self
-                .outputs
-                .iter()
-                .filter(|o| o.connected || self.outputs.len() <= 1)
-                .collect();
-            if visible.is_empty() {
-                return;
-            }
-
-            let count = visible.len() as f32;
-            let gap = 16.0;
-            let pad_x = 18.0;
-            let pad_y = 14.0;
-            let max_card_w = 210.0;
-            let avail_w = (bounds.width - pad_x * 2.0 - gap * (count - 1.0)).max(80.0);
-            let card_w = (avail_w / count).min(max_card_w);
-            let card_h = (bounds.height - pad_y * 2.0).clamp(52.0, 86.0);
-            let total_w = card_w * count + gap * (count - 1.0);
-            let start_x = (bounds.width - total_w) * 0.5;
-            let start_y = (bounds.height - card_h) * 0.5;
-
-            for (i, out) in visible.iter().enumerate() {
-                let selected = self.selected_output == Some(out.name.as_str());
-                let x = start_x + i as f32 * (card_w + gap);
-                let rect = Path::rounded_rectangle(
-                    Point::new(x, start_y),
-                    Size::new(card_w, card_h),
-                    theme::RADIUS_CARD.into(),
-                );
+        let geom = self
+            .cache
+            .draw(renderer, canvas_frame_size_for_bounds(bounds), |frame| {
                 frame.fill(
-                    &rect,
-                    if selected {
-                        theme::BG_PANEL
-                    } else {
-                        theme::BG_SURFACE
-                    },
-                );
-                frame.stroke(
-                    &rect,
-                    Stroke::default()
-                        .with_color(if selected {
-                            theme::ACCENT_NV
-                        } else {
-                            theme::BORDER
-                        })
-                        .with_width(if selected { 2.0 } else { 1.0 }),
+                    &Path::rectangle(Point::ORIGIN, bounds.size()),
+                    theme::BG_APP,
                 );
 
-                // Pequeno pedestal geometrico flat abaixo do monitor
-                let stand_w = 28.0;
-                let stand = Path::rectangle(
-                    Point::new(x + (card_w - stand_w) * 0.5, start_y + card_h),
-                    Size::new(stand_w, 4.0),
-                );
-                frame.fill(&stand, theme::BORDER_STRONG);
+                if !bounds.width.is_finite()
+                    || !bounds.height.is_finite()
+                    || bounds.width <= 0.0
+                    || bounds.height <= 0.0
+                {
+                    return;
+                }
 
-                let mode_str = out
-                    .modes
+                let visible: Vec<&DisplayOutputInfo> = self
+                    .outputs
                     .iter()
-                    .find(|m| m.id == out.current_mode_id)
-                    .map(|m| {
-                        format!(
-                            "{}x{} @ {:.0} Hz",
-                            m.width,
-                            m.height,
-                            f64::from(m.refresh_mhz) / 1000.0
-                        )
-                    })
-                    .unwrap_or_else(|| String::from("Sem modo"));
+                    .filter(|o| o.connected || self.outputs.len() <= 1)
+                    .collect();
+                if visible.is_empty() {
+                    return;
+                }
 
-                // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
-                let title = format!("{} · {}", out.id, out.name);
-                let title_w = estimate_mono_text_width(&title, theme::TEXT_BODY)
-                    .min((card_w - 12.0).max(0.0));
-                let title_pos = clamp_finite_text_pos(
-                    x + (card_w - title_w) * 0.5,
-                    start_y + card_h * 0.36 - theme::TEXT_BODY * 0.55,
-                    x + 6.0,
-                    (x + card_w - 6.0).min(bounds.width - 4.0),
-                    start_y + 4.0,
-                    (start_y + card_h - theme::TEXT_BODY - 4.0)
-                        .min(bounds.height - theme::TEXT_BODY - 1.0),
-                );
-                frame.fill_text(Text {
-                    content: title,
-                    position: title_pos,
-                    color: if selected {
-                        theme::ACCENT_NV
-                    } else {
-                        theme::TEXT_PRIMARY
-                    },
-                    size: Pixels(theme::TEXT_BODY),
-                    font: theme::font_mono_semibold(),
-                    horizontal_alignment: alignment::Horizontal::Left,
-                    vertical_alignment: alignment::Vertical::Top,
-                    ..Text::default()
-                });
-                let sub_w = estimate_mono_text_width(&mode_str, theme::TEXT_MICRO)
-                    .min((card_w - 12.0).max(0.0));
-                let sub_pos = clamp_finite_text_pos(
-                    x + (card_w - sub_w) * 0.5,
-                    start_y + card_h * 0.68 - theme::TEXT_MICRO * 0.55,
-                    x + 6.0,
-                    (x + card_w - 6.0).min(bounds.width - 4.0),
-                    start_y + 4.0,
-                    (start_y + card_h - theme::TEXT_MICRO - 4.0)
-                        .min(bounds.height - theme::TEXT_MICRO - 1.0),
-                );
-                frame.fill_text(Text {
-                    content: mode_str,
-                    position: sub_pos,
-                    color: theme::TEXT_SECONDARY,
-                    size: Pixels(theme::TEXT_MICRO),
-                    font: theme::font_mono(),
-                    horizontal_alignment: alignment::Horizontal::Left,
-                    vertical_alignment: alignment::Vertical::Top,
-                    ..Text::default()
-                });
-            }
+                let count = visible.len() as f32;
+                let gap = 16.0;
+                let pad_x = 18.0;
+                let pad_y = 14.0;
+                let max_card_w = 210.0;
+                let avail_w = (bounds.width - pad_x * 2.0 - gap * (count - 1.0)).max(80.0);
+                let card_w = (avail_w / count).min(max_card_w);
+                let card_h = (bounds.height - pad_y * 2.0).clamp(52.0, 86.0);
+                let total_w = card_w * count + gap * (count - 1.0);
+                let start_x = (bounds.width - total_w) * 0.5;
+                let start_y = (bounds.height - card_h) * 0.5;
 
-            frame.stroke(
-                &Path::rectangle(Point::ORIGIN, bounds.size()),
-                Stroke::default().with_color(theme::BORDER).with_width(1.0),
-            );
-        });
+                for (i, out) in visible.iter().enumerate() {
+                    let selected = self.selected_output == Some(out.name.as_str());
+                    let x = start_x + i as f32 * (card_w + gap);
+                    let rect = Path::rounded_rectangle(
+                        Point::new(x, start_y),
+                        Size::new(card_w, card_h),
+                        theme::RADIUS_CARD.into(),
+                    );
+                    frame.fill(
+                        &rect,
+                        if selected {
+                            theme::BG_PANEL
+                        } else {
+                            theme::BG_SURFACE
+                        },
+                    );
+                    frame.stroke(
+                        &rect,
+                        Stroke::default()
+                            .with_color(if selected {
+                                theme::ACCENT_NV
+                            } else {
+                                theme::BORDER
+                            })
+                            .with_width(if selected { 2.0 } else { 1.0 }),
+                    );
+
+                    let stand_w = 28.0;
+                    let stand = Path::rectangle(
+                        Point::new(x + (card_w - stand_w) * 0.5, start_y + card_h),
+                        Size::new(stand_w, 4.0),
+                    );
+                    frame.fill(&stand, theme::BORDER_STRONG);
+                }
+
+                frame.stroke(
+                    &Path::rectangle(Point::ORIGIN, bounds.size()),
+                    Stroke::default().with_color(theme::BORDER).with_width(1.0),
+                );
+            });
 
         vec![geom]
     }
 }
 
-/// Secao completa de selecao de monitores com diagrama flat cacheado + cards clicaveis.
+/// Secao completa de selecao de monitores com diagrama flat nativo + cards clicaveis.
 pub fn view_monitors_section(app: &NvPanelApp) -> Element<'_, Message> {
-    let diagram = Canvas::new(MonitorDiagramCanvas {
-        outputs: &app.outputs,
-        selected_output: app.selected_output.as_deref(),
-        cache: &app.chart_caches.monitor_diagram,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(110.0));
+    let visible: Vec<&DisplayOutputInfo> = app
+        .outputs
+        .iter()
+        .filter(|o| o.connected || app.outputs.len() <= 1)
+        .collect();
+
+    let mut diagram_row = row![].spacing(16).align_y(Alignment::Center);
+    for out in &visible {
+        let selected = app.selected_output.as_deref() == Some(out.name.as_str());
+        let mode_str = out
+            .modes
+            .iter()
+            .find(|m| m.id == out.current_mode_id)
+            .map(|m| {
+                format!(
+                    "{}x{} @ {:.0} Hz",
+                    m.width,
+                    m.height,
+                    f64::from(m.refresh_mhz) / 1000.0
+                )
+            })
+            .unwrap_or_else(|| String::from("Sem modo"));
+
+        let screen_box = container(
+            column![
+                text(format!("{} · {}", out.id, out.name))
+                    .font(theme::font_mono_semibold())
+                    .size(theme::TEXT_BODY)
+                    .color(if selected {
+                        theme::ACCENT_NV
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+                text(mode_str)
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(4)
+            .align_x(Alignment::Center),
+        )
+        .center_x(Length::Fixed(196.0))
+        .center_y(Length::Fixed(68.0))
+        .style(theme::monitor_card_style(selected));
+
+        let stand = container(Space::new(28.0, 4.0)).style(theme::hairline_h_style);
+
+        let monitor_tile = button(column![screen_box, stand].align_x(Alignment::Center))
+            .padding(0)
+            .style(theme::ghost_button_style(false))
+            .on_press(Message::SelectOutput(out.name.clone()));
+
+        diagram_row = diagram_row.push(monitor_tile);
+    }
+
+    let diagram = container(diagram_row)
+        .center_x(Length::Fill)
+        .center_y(Length::Fixed(110.0))
+        .style(theme::canvas_frame_style);
 
     let mut monitors_row = row![].spacing(12).width(Length::Fill);
-    for out in &app.outputs {
-        if !out.connected && app.outputs.len() > 1 {
-            continue;
-        }
+    for out in &visible {
         let selected = app.selected_output.as_deref() == Some(out.name.as_str());
         let cur_mode_str = out
             .modes

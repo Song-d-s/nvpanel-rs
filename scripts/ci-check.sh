@@ -128,6 +128,8 @@ forbidden_re = re.compile(
 forbidden_widget_align_re = re.compile(
     r"\b(?:Horizontal::(?:Center|Right)|Vertical::(?:Center|Bottom))\b"
 )
+forbidden_widget_canvas_text_re = re.compile(r"\.(?:fill_text|draw_with)\s*\(")
+forbidden_widget_path_line_re = re.compile(r"\bPath::line\s*\(")
 allow_re = re.compile(r"#\[allow\(")
 str_re = re.compile(r'"(?:\\.|[^"\\])*"')
 
@@ -184,6 +186,14 @@ for path in sorted(root.glob("crates/*/src/**/*.rs")):
             if m_align:
                 violations.append(
                     f"{path}:{lineno}: alinhamento proibido '{m_align.group(0)}' em widgets Canvas (risco de crash NaN em tiny-skia; use Horizontal::Left e Vertical::Top): {raw.strip()}"
+                )
+            if not in_cfg_test and forbidden_widget_canvas_text_re.search(cleaned):
+                violations.append(
+                    f"{path}:{lineno}: texto dentro de Canvas ('.fill_text(' / '.draw_with(') proibido em widgets (causa panic NaN em tiny-skia ou corrupcao de malha no wgpu; use widgets text(...) nativos externos): {raw.strip()}"
+                )
+            if not in_cfg_test and forbidden_widget_path_line_re.search(cleaned):
+                violations.append(
+                    f"{path}:{lineno}: Path::line(...) proibido em widgets Canvas (linhas horizontais/verticais tem area zero e sofrem culling em iced_tiny_skia 0.13.0; use draw_h_line/draw_v_line/draw_dashed_*): {raw.strip()}"
                 )
 
         if not in_cfg_test:

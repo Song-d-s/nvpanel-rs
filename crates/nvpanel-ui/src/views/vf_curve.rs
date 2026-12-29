@@ -4,8 +4,8 @@ use crate::app::{format_vf_voltage_mv, parse_vf_cap_uv, NvPanelApp};
 use crate::state::{Message, ServiceStatus};
 use crate::theme::{self, BadgeTone};
 use crate::views::{kv_row, offline_service_banner, section_card, status_badge};
-use crate::widgets::{effective_vf_khz, InteractiveVfCurveChart};
-use iced::widget::{button, canvas::Canvas, column, container, row, text, text_input, Space};
+use crate::widgets::{effective_vf_khz, view_vf_curve_chart};
+use iced::widget::{button, column, container, row, text, text_input, Space};
 use iced::{Alignment, Element, Length};
 use nvpanel_core::{
     find_vf_anchor_point_uv, reachable_vf_cap_range_for_anchor_khz, CoreMode,
@@ -237,15 +237,13 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
     .style(theme::card_style);
     content = content.push(toolbar);
 
-    let chart_widget = Canvas::new(InteractiveVfCurveChart {
-        points: &app.vf_curve,
-        staged_offsets: &app.staged.tuning.vf_offsets_khz,
-        selected_idx: app.selected_vf_point_idx,
+    let chart_widget = view_vf_curve_chart(
+        &app.vf_curve,
+        &app.staged.tuning.vf_offsets_khz,
+        app.selected_vf_point_idx,
         editable,
-        cache: &app.chart_caches.vf_curve,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(340.0));
+        &app.chart_caches.vf_curve,
+    );
 
     let divisor = app
         .daemon_diagnostics

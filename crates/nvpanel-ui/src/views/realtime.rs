@@ -4,8 +4,8 @@ use crate::app::NvPanelApp;
 use crate::state::{Message, PollingInterval, ServiceStatus};
 use crate::theme;
 use crate::views::{offline_service_banner, section_card_with_right};
-use crate::widgets::RealtimeLineChart;
-use iced::widget::{button, canvas::Canvas, column, container, row, text, Space};
+use crate::widgets::view_realtime_chart;
+use iced::widget::{button, column, container, row, text, Space};
 use iced::{Alignment, Element, Length};
 
 fn realtime_chart_card<'a>(
@@ -49,16 +49,7 @@ fn realtime_chart_card<'a>(
     .align_y(Alignment::Center)
     .into();
 
-    let chart = Canvas::new(RealtimeLineChart {
-        values,
-        y_min,
-        y_max,
-        unit,
-        line_color: color,
-        cache,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(185.0));
+    let chart = view_realtime_chart(values, y_min, y_max, unit, color, cache);
 
     section_card_with_right(title, Some(header_right), chart)
 }

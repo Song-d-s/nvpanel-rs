@@ -1,16 +1,17 @@
 //! Curva de ventoinha interativa (Tela 5: 5 nos arrastaveis + linha de temp ao vivo)
-//! com `canvas::Cache` para camada base e overlay leve de destaque durante arraste.
+//! com `canvas::Cache` puramente vetorial e rotulos nativos externos de eixos e nos.
 
 use crate::state::Message;
 use crate::theme;
 use crate::widgets::{
-    clamp_finite_text_pos, estimate_mono_text_width, inner_plot_rect, map_to_plot, unmap_from_plot,
+    canvas_frame_size_for_bounds, compact_plot_rect, draw_dashed_v_line, draw_h_line, draw_v_line,
+    map_to_plot, stroke_polyline_safe, unmap_from_plot, x_axis_labels, y_axis_labels, DashStyle,
 };
-use iced::alignment;
 use iced::event;
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, LineDash, Path, Stroke, Text};
-use iced::{Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
+use iced::widget::{column, container, row, text, Space};
+use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 use nvpanel_core::FanCurvePoint;
 
 pub struct InteractiveFanCurveChart<'a> {
@@ -36,7 +37,7 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<Message>) {
-        let Some(plot) = inner_plot_rect(bounds.size()) else {
+        let Some(plot) = compact_plot_rect(bounds.size()) else {
             return (event::Status::Ignored, None);
         };
         let Some(pos) = cursor.position_in(bounds) else {
@@ -113,17 +114,18 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let base_geom = self.cache.draw(renderer, bounds.size(), |frame| {
+        let frame_size = canvas_frame_size_for_bounds(bounds);
+        let base_geom = self.cache.draw(renderer, frame_size, |frame| {
             frame.fill(
                 &Path::rectangle(Point::ORIGIN, bounds.size()),
                 theme::BG_APP,
             );
 
-            let Some(plot) = inner_plot_rect(bounds.size()) else {
+            let Some(plot) = compact_plot_rect(bounds.size()) else {
                 return;
             };
 
-            draw_fan_grid(frame, plot, bounds.size());
+            draw_fan_grid(frame, plot);
 
             let crit_x = map_to_plot(
                 f32::from(self.critical_temp_c.clamp(20, 100)),
@@ -135,19 +137,16 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                 plot,
             )
             .x;
-            frame.stroke(
-                &Path::line(
-                    Point::new(crit_x, plot.y),
-                    Point::new(crit_x, plot.y + plot.height),
-                ),
-                Stroke {
-                    style: canvas::Style::Solid(theme::SEMANTIC_ERR),
-                    width: 1.25,
-                    line_dash: LineDash {
-                        segments: &[4.0, 3.0],
-                        offset: 0,
-                    },
-                    ..Stroke::default()
+            draw_dashed_v_line(
+                frame,
+                crit_x,
+                plot.y,
+                plot.y + plot.height,
+                DashStyle {
+                    thickness: 1.25,
+                    dash: 4.0,
+                    gap: 3.0,
+                    color: theme::SEMANTIC_ERR,
                 },
             );
 
@@ -162,19 +161,16 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                     plot,
                 )
                 .x;
-                frame.stroke(
-                    &Path::line(
-                        Point::new(live_x, plot.y),
-                        Point::new(live_x, plot.y + plot.height),
-                    ),
-                    Stroke {
-                        style: canvas::Style::Solid(theme::SEMANTIC_WARN),
-                        width: 1.5,
-                        line_dash: LineDash {
-                            segments: &[5.0, 3.0],
-                            offset: 0,
-                        },
-                        ..Stroke::default()
+                draw_dashed_v_line(
+                    frame,
+                    live_x,
+                    plot.y,
+                    plot.y + plot.height,
+                    DashStyle {
+                        thickness: 1.5,
+                        dash: 5.0,
+                        gap: 3.0,
+                        color: theme::SEMANTIC_WARN,
                     },
                 );
                 if let Some(fan_pct) = self.live_fan_percent {
@@ -207,7 +203,7 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                 })
                 .collect();
 
-            if let Some(first) = pts.first() {
+            if let Some(&first) = pts.first() {
                 let fill = Path::new(|b| {
                     b.move_to(Point::new(plot.x, plot.y + plot.height));
                     b.line_to(Point::new(plot.x, first.y));
@@ -222,26 +218,18 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                 });
                 frame.fill(&fill, theme::ACCENT_NV_FILL);
 
-                let line = Path::new(|b| {
-                    b.move_to(Point::new(plot.x, first.y));
-                    for &pt in &pts {
-                        b.line_to(pt);
-                    }
-                    if let Some(last) = pts.last() {
-                        b.line_to(Point::new(crit_x, last.y));
-                    }
-                    b.line_to(Point::new(crit_x, plot.y));
-                    b.line_to(Point::new(plot.x + plot.width, plot.y));
-                });
-                frame.stroke(
-                    &line,
-                    Stroke::default()
-                        .with_color(theme::ACCENT_NV)
-                        .with_width(2.0),
-                );
+                let mut line_pts = Vec::with_capacity(pts.len() + 4);
+                line_pts.push(Point::new(plot.x, first.y));
+                line_pts.extend_from_slice(&pts);
+                if let Some(&last) = pts.last() {
+                    line_pts.push(Point::new(crit_x, last.y));
+                }
+                line_pts.push(Point::new(crit_x, plot.y));
+                line_pts.push(Point::new(plot.x + plot.width, plot.y));
+                stroke_polyline_safe(frame, &line_pts, 2.0, theme::ACCENT_NV);
             }
 
-            for (i, &pt) in pts.iter().enumerate() {
+            for &pt in &pts {
                 let node = Path::rounded_rectangle(
                     Point::new(pt.x - 5.5, pt.y - 5.5),
                     Size::new(11.0, 11.0),
@@ -252,29 +240,6 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
                     &node,
                     Stroke::default().with_color(theme::BG_APP).with_width(1.5),
                 );
-                if let Some(p) = self.points.get(i) {
-                    // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
-                    let label = format!("{}C/{}%", p.temp_c, p.speed_percent);
-                    let est_w = estimate_mono_text_width(&label, theme::TEXT_MICRO);
-                    let label_pos = clamp_finite_text_pos(
-                        pt.x - est_w * 0.5,
-                        pt.y - theme::TEXT_MICRO - 8.0,
-                        plot.x + 2.0,
-                        plot.x + plot.width - est_w - 2.0,
-                        plot.y + 2.0,
-                        plot.y + plot.height - theme::TEXT_MICRO - 2.0,
-                    );
-                    frame.fill_text(Text {
-                        content: label,
-                        position: label_pos,
-                        color: theme::TEXT_SECONDARY,
-                        size: Pixels(theme::TEXT_MICRO),
-                        font: theme::font_mono(),
-                        horizontal_alignment: alignment::Horizontal::Left,
-                        vertical_alignment: alignment::Vertical::Top,
-                        ..Text::default()
-                    });
-                }
             }
 
             frame.stroke(
@@ -286,7 +251,7 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
         let Some(drag_idx) = state.dragging_idx else {
             return vec![base_geom];
         };
-        let (Some(plot), Some(p)) = (inner_plot_rect(bounds.size()), self.points.get(drag_idx))
+        let (Some(plot), Some(p)) = (compact_plot_rect(bounds.size()), self.points.get(drag_idx))
         else {
             return vec![base_geom];
         };
@@ -299,7 +264,7 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
             100.0,
             plot,
         );
-        let mut overlay = Frame::new(renderer, bounds.size());
+        let mut overlay = Frame::new(renderer, frame_size);
         let highlight = Path::rounded_rectangle(
             Point::new(pt.x - 7.5, pt.y - 7.5),
             Size::new(15.0, 15.0),
@@ -316,69 +281,131 @@ impl canvas::Program<Message> for InteractiveFanCurveChart<'_> {
     }
 }
 
-fn draw_fan_grid(frame: &mut Frame, plot: Rectangle, bounds: Size) {
-    let max_tick_y = (bounds.height - theme::TEXT_MICRO - 1.0).max(0.0);
+fn draw_fan_grid(frame: &mut Frame, plot: Rectangle) {
     for i in 0..=4 {
         let t = i as f32 / 4.0;
-        let pct = t * 100.0;
         let y = plot.y + plot.height * (1.0 - t);
-        frame.stroke(
-            &Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)),
-            Stroke::default()
-                .with_color(theme::CHART_GRID)
-                .with_width(1.0),
+        draw_h_line(
+            frame,
+            plot.x,
+            plot.x + plot.width,
+            y,
+            1.0,
+            theme::CHART_GRID,
         );
-        // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
-        let y_label = format!("{pct:.0}%");
-        let y_est_w = estimate_mono_text_width(&y_label, theme::TEXT_MICRO);
-        let y_pos = clamp_finite_text_pos(
-            plot.x - 6.0 - y_est_w,
-            y - theme::TEXT_MICRO * 0.6,
-            2.0,
-            bounds.width - 4.0,
-            0.0,
-            max_tick_y,
-        );
-        frame.fill_text(Text {
-            content: y_label,
-            position: y_pos,
-            color: theme::TEXT_MUTED,
-            size: Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Left,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        });
 
-        let deg = 20.0 + t * 80.0;
         let x = plot.x + plot.width * t;
-        frame.stroke(
-            &Path::line(Point::new(x, plot.y), Point::new(x, plot.y + plot.height)),
-            Stroke::default()
-                .with_color(theme::CHART_GRID)
-                .with_width(1.0),
+        draw_v_line(
+            frame,
+            x,
+            plot.y,
+            plot.y + plot.height,
+            1.0,
+            theme::CHART_GRID,
         );
-        let x_label = format!("{deg:.0} C");
-        let x_est_w = estimate_mono_text_width(&x_label, theme::TEXT_MICRO);
-        let x_pos = clamp_finite_text_pos(
-            x - x_est_w * 0.5,
-            plot.y + plot.height + 6.0,
-            2.0,
-            bounds.width - x_est_w - 2.0,
-            0.0,
-            max_tick_y,
-        );
-        frame.fill_text(Text {
-            content: x_label,
-            position: x_pos,
-            color: theme::TEXT_MUTED,
-            size: Pixels(theme::TEXT_MICRO),
-            font: theme::font_mono(),
-            horizontal_alignment: alignment::Horizontal::Left,
-            vertical_alignment: alignment::Vertical::Top,
-            ..Text::default()
-        });
     }
+}
+
+/// Compoe `InteractiveFanCurveChart` puramente vetorial com eixos X/Y e tabela
+/// compacta dos pontos em widgets `text(...)` nativos (sem texto dentro do `Canvas`).
+pub fn view_fan_curve_chart<'a>(
+    points: &'a [FanCurvePoint],
+    critical_temp_c: u8,
+    live_temp_c: Option<u32>,
+    live_fan_percent: Option<u8>,
+    cache: &'a canvas::Cache,
+) -> Element<'a, Message> {
+    let chart_h = 265.0;
+    let y_w = 38.0;
+
+    let mut y_col = column![].width(Length::Fill).height(Length::Fill);
+    for (idx, lbl) in y_axis_labels(0.0, 100.0, "%").into_iter().enumerate() {
+        if idx > 0 {
+            y_col = y_col.push(Space::with_height(Length::Fill));
+        }
+        y_col = y_col.push(
+            container(
+                text(lbl)
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_MUTED),
+            )
+            .align_right(Length::Fill),
+        );
+    }
+    let y_axis = container(y_col)
+        .width(Length::Fixed(y_w))
+        .height(Length::Fixed(chart_h))
+        .padding([4.0, 0.0]);
+
+    let canvas = Canvas::new(InteractiveFanCurveChart {
+        points,
+        critical_temp_c,
+        live_temp_c,
+        live_fan_percent,
+        cache,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(chart_h));
+
+    let mut x_row = row![Space::with_width(Length::Fixed(y_w + 6.0))]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    for (idx, lbl) in x_axis_labels(20.0, 100.0, " C").into_iter().enumerate() {
+        if idx > 0 {
+            x_row = x_row.push(Space::with_width(Length::Fill));
+        }
+        x_row = x_row.push(
+            text(lbl)
+                .font(theme::font_mono())
+                .size(theme::TEXT_MICRO)
+                .color(theme::TEXT_MUTED),
+        );
+    }
+
+    let mut nodes_row = row![].spacing(6).width(Length::Fill);
+    for (idx, p) in points.iter().enumerate() {
+        nodes_row = nodes_row.push(
+            container(
+                text(format!("#{} {}C / {}%", idx + 1, p.temp_c, p.speed_percent))
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .padding([3.0, 7.0])
+            .style(theme::inset_surface_style),
+        );
+    }
+
+    let legend = row![
+        container(Space::new(6.0, 6.0)).style(theme::dot_style(theme::ACCENT_NV)),
+        text("Curva")
+            .font(theme::font_mono())
+            .size(theme::TEXT_MICRO)
+            .color(theme::TEXT_SECONDARY),
+        container(Space::new(6.0, 6.0)).style(theme::dot_style(theme::SEMANTIC_WARN)),
+        text("Ao vivo")
+            .font(theme::font_mono())
+            .size(theme::TEXT_MICRO)
+            .color(theme::TEXT_SECONDARY),
+        container(Space::new(6.0, 6.0)).style(theme::dot_style(theme::SEMANTIC_ERR)),
+        text(format!("Critica ({critical_temp_c} C)"))
+            .font(theme::font_mono())
+            .size(theme::TEXT_MICRO)
+            .color(theme::TEXT_SECONDARY),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    column![
+        row![y_axis, canvas].spacing(6).width(Length::Fill),
+        x_row,
+        nodes_row,
+        legend,
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .into()
 }
 
 pub(crate) fn compute_fan_drag_temp_bounds(

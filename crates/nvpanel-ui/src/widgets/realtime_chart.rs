@@ -1,12 +1,16 @@
-//! Grafico de linha flat em tempo real (Tela 2: grid 2x2 de telemetria) com `canvas::Cache`.
+//! Grafico de linha flat em tempo real (Tela 2: grid 2x2 de telemetria) com `canvas::Cache`
+//! puramente vetorial e rotulos de eixo/estado vazio em widgets `text(...)` nativos.
 
 use crate::state::Message;
 use crate::theme;
-use crate::widgets::{inner_plot_rect, map_to_plot};
-use iced::alignment;
+use crate::widgets::{
+    canvas_frame_size_for_bounds, compact_plot_rect, draw_dashed_h_line, draw_h_line, map_to_plot,
+    stroke_polyline_safe, y_axis_labels, DashStyle,
+};
 use iced::mouse;
-use iced::widget::canvas::{self, Geometry, LineDash, Path, Stroke, Text};
-use iced::{Color, Pixels, Point, Rectangle, Renderer, Theme};
+use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke};
+use iced::widget::{column, container, row, stack, text, Space};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
 /// Dados sanitizados e projetados para renderizacao do grafico em tempo real.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,127 +114,152 @@ impl canvas::Program<Message> for RealtimeLineChart<'_> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
-            let bg = Path::rectangle(Point::ORIGIN, bounds.size());
-            frame.fill(&bg, theme::BG_APP);
+        let geom = self
+            .cache
+            .draw(renderer, canvas_frame_size_for_bounds(bounds), |frame| {
+                let bg = Path::rectangle(Point::ORIGIN, bounds.size());
+                frame.fill(&bg, theme::BG_APP);
 
-            let Some(plot) = inner_plot_rect(bounds.size()) else {
-                return;
-            };
+                let Some(plot) = compact_plot_rect(bounds.size()) else {
+                    return;
+                };
 
-            let data = build_realtime_plot_data(&self.values, self.y_min, self.y_max, plot);
-            let max_x = (bounds.width - 4.0).max(0.0);
-            let max_tick_y = (bounds.height - theme::TEXT_MICRO - 1.0).max(0.0);
+                let data = build_realtime_plot_data(&self.values, self.y_min, self.y_max, plot);
 
-            for i in 0..=4 {
-                let t = i as f32 / 4.0;
-                let val = data.y_lo + (data.y_hi - data.y_lo) * t;
-                let y = plot.y + plot.height * (1.0 - t);
-                let line = Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y));
-                frame.stroke(
-                    &line,
-                    Stroke::default()
-                        .with_color(theme::CHART_GRID)
-                        .with_width(1.0),
-                );
-                // Defesa contra panic no fallback tiny-skia: usar apenas Left/Top com coordenadas locais.
-                let label_x = (plot.x - 44.0).clamp(2.0, max_x.max(2.0));
-                let label_y = (y - theme::TEXT_MICRO * 0.6).clamp(0.0, max_tick_y);
-                frame.fill_text(Text {
-                    content: format!("{val:.0}{}", self.unit),
-                    position: Point::new(label_x, label_y),
-                    color: theme::TEXT_MUTED,
-                    size: Pixels(theme::TEXT_MICRO),
-                    font: theme::font_mono(),
-                    horizontal_alignment: alignment::Horizontal::Left,
-                    vertical_alignment: alignment::Vertical::Top,
-                    ..Text::default()
-                });
-            }
-
-            if data.points.len() >= 2 {
-                if let (Some(&first), Some(&last)) = (data.points.first(), data.points.last()) {
-                    let fill_color = Color::from_rgba(
-                        self.line_color.r,
-                        self.line_color.g,
-                        self.line_color.b,
-                        0.14,
+                for i in 0..=4 {
+                    let t = i as f32 / 4.0;
+                    let y = plot.y + plot.height * (1.0 - t);
+                    draw_h_line(
+                        frame,
+                        plot.x,
+                        plot.x + plot.width,
+                        y,
+                        1.0,
+                        theme::CHART_GRID,
                     );
-                    let fill_path = Path::new(|b| {
-                        b.move_to(Point::new(first.x, plot.y + plot.height));
-                        for &pt in &data.points {
-                            b.line_to(pt);
-                        }
-                        b.line_to(Point::new(last.x, plot.y + plot.height));
-                        b.close();
-                    });
-                    frame.fill(&fill_path, fill_color);
-
-                    let stroke_path = Path::new(|b| {
-                        b.move_to(first);
-                        for &pt in data.points.iter().skip(1) {
-                            b.line_to(pt);
-                        }
-                    });
-                    frame.stroke(
-                        &stroke_path,
-                        Stroke::default()
-                            .with_color(self.line_color)
-                            .with_width(1.75),
-                    );
-
-                    let last_dot = Path::circle(last, 3.5);
-                    frame.fill(&last_dot, self.line_color);
                 }
-            } else if let (Some(&pt), Some(ref_y)) = (data.points.first(), data.reference_y) {
-                let ref_line = Path::line(
-                    Point::new(plot.x, ref_y),
-                    Point::new(plot.x + plot.width, ref_y),
-                );
-                frame.stroke(
-                    &ref_line,
-                    Stroke {
-                        style: canvas::Style::Solid(self.line_color),
-                        width: 1.25,
-                        line_dash: LineDash {
-                            segments: &[4.0, 4.0],
-                            offset: 0,
-                        },
-                        ..Stroke::default()
-                    },
-                );
-                let dot = Path::circle(pt, 4.0);
-                frame.fill(&dot, self.line_color);
-            } else {
-                let est_msg_w = 216.0_f32.min(plot.width);
-                let msg_min_x = plot.x + 4.0;
-                let msg_x = (plot.x + (plot.width - est_msg_w) * 0.5)
-                    .clamp(msg_min_x, max_x.max(msg_min_x));
-                let max_msg_y = (bounds.height - theme::TEXT_LABEL - 4.0).max(0.0);
-                let msg_min_y = plot.y + 4.0;
-                let msg_y = (plot.y + (plot.height - theme::TEXT_LABEL) * 0.5)
-                    .clamp(msg_min_y, max_msg_y.max(msg_min_y));
-                frame.fill_text(Text {
-                    content: String::from("Aguardando amostras de telemetria..."),
-                    position: Point::new(msg_x, msg_y),
-                    color: theme::TEXT_MUTED,
-                    size: Pixels(theme::TEXT_LABEL),
-                    font: theme::font_ui(),
-                    horizontal_alignment: alignment::Horizontal::Left,
-                    vertical_alignment: alignment::Vertical::Top,
-                    ..Text::default()
-                });
-            }
 
-            let border = Path::rectangle(plot.position(), plot.size());
-            frame.stroke(
-                &border,
-                Stroke::default().with_color(theme::BORDER).with_width(1.0),
-            );
-        });
+                if data.points.len() >= 2 {
+                    if let (Some(&first), Some(&last)) = (data.points.first(), data.points.last()) {
+                        let fill_color = Color::from_rgba(
+                            self.line_color.r,
+                            self.line_color.g,
+                            self.line_color.b,
+                            0.14,
+                        );
+                        let fill_path = Path::new(|b| {
+                            b.move_to(Point::new(first.x, plot.y + plot.height));
+                            for &pt in &data.points {
+                                b.line_to(pt);
+                            }
+                            b.line_to(Point::new(last.x, plot.y + plot.height));
+                            b.close();
+                        });
+                        frame.fill(&fill_path, fill_color);
+
+                        stroke_polyline_safe(frame, &data.points, 1.75, self.line_color);
+
+                        let last_dot = Path::circle(last, 3.5);
+                        frame.fill(&last_dot, self.line_color);
+                    }
+                } else if let (Some(&pt), Some(ref_y)) = (data.points.first(), data.reference_y) {
+                    draw_dashed_h_line(
+                        frame,
+                        plot.x,
+                        plot.x + plot.width,
+                        ref_y,
+                        DashStyle {
+                            thickness: 1.25,
+                            dash: 4.0,
+                            gap: 4.0,
+                            color: self.line_color,
+                        },
+                    );
+                    let dot = Path::circle(pt, 4.0);
+                    frame.fill(&dot, self.line_color);
+                }
+
+                let border = Path::rectangle(plot.position(), plot.size());
+                frame.stroke(
+                    &border,
+                    Stroke::default().with_color(theme::BORDER).with_width(1.0),
+                );
+            });
 
         vec![geom]
     }
+}
+
+/// Compoe o `RealtimeLineChart` puramente vetorial com rotulos nativos do eixo Y
+/// e estado vazio nativo via `stack!` (sem texto dentro do `Canvas`).
+pub fn view_realtime_chart<'a>(
+    values: Vec<f32>,
+    y_min: f32,
+    y_max: f32,
+    unit: &'static str,
+    line_color: Color,
+    cache: &'a canvas::Cache,
+) -> Element<'a, Message> {
+    let (y_lo, y_hi) = sanitize_y_bounds(y_min, y_max);
+    let has_samples = values.iter().any(|v| v.is_finite());
+    let labels = y_axis_labels(y_lo, y_hi, unit);
+
+    let mut y_col = column![].width(Length::Fill).height(Length::Fill);
+    for (idx, lbl) in labels.into_iter().enumerate() {
+        if idx > 0 {
+            y_col = y_col.push(Space::with_height(Length::Fill));
+        }
+        y_col = y_col.push(
+            container(
+                text(lbl)
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_MUTED),
+            )
+            .align_right(Length::Fill),
+        );
+    }
+
+    let y_axis = container(y_col)
+        .width(Length::Fixed(54.0))
+        .height(Length::Fixed(185.0))
+        .padding([4.0, 0.0]);
+
+    let canvas_el: Element<'a, Message> = Canvas::new(RealtimeLineChart {
+        values,
+        y_min,
+        y_max,
+        unit,
+        line_color,
+        cache,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(185.0))
+    .into();
+
+    let plot_area: Element<'a, Message> = if has_samples {
+        canvas_el
+    } else {
+        stack![
+            canvas_el,
+            container(
+                text("Aguardando amostras de telemetria...")
+                    .font(theme::font_ui())
+                    .size(theme::TEXT_LABEL)
+                    .color(theme::TEXT_MUTED),
+            )
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(185.0)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(185.0))
+        .into()
+    };
+
+    row![y_axis, plot_area]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]
