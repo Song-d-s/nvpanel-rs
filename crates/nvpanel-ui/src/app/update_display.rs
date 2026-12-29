@@ -2,9 +2,13 @@
 
 use crate::app::NvPanelApp;
 use crate::ipc;
-use crate::state::{read_output_edid_limits, ColorChannelSelection, Message, ToastLevel};
+use crate::state::{
+    evaluate_custom_mode_edid, read_output_edid_limits, ColorChannelSelection, Message, ToastLevel,
+};
 use iced::{clipboard, Task};
-use nvpanel_core::{ColorCalibration, ColorRangeKind, ColorSpaceKind, PendingDisplayChange};
+use nvpanel_core::{
+    compute_cvt_timing, ColorCalibration, ColorRangeKind, ColorSpaceKind, PendingDisplayChange,
+};
 
 impl NvPanelApp {
     pub(crate) fn update_display_and_color(&mut self, message: Message) -> Task<Message> {
@@ -69,12 +73,36 @@ impl NvPanelApp {
                 Task::none()
             }
             Message::AddCustomMode => {
+                if self.busy_action {
+                    return Task::none();
+                }
                 let Some(out_name) = self.selected_output.clone() else {
                     self.show_toast(ToastLevel::Error, "Nenhuma saida de video selecionada.");
                     return Task::none();
                 };
                 match self.custom_mode_form.build_request(&out_name) {
                     Ok(req) => {
+                        if let Some(ref limits) = self.selected_edid_limits {
+                            match compute_cvt_timing(
+                                req.width,
+                                req.height,
+                                req.refresh_mhz,
+                                req.timing,
+                            ) {
+                                Ok(preview) => {
+                                    if let Err(err) =
+                                        evaluate_custom_mode_edid(&req, &preview, limits)
+                                    {
+                                        self.show_toast(ToastLevel::Error, err);
+                                        return Task::none();
+                                    }
+                                }
+                                Err(err) => {
+                                    self.show_toast(ToastLevel::Error, format!("Erro CVT: {err}"));
+                                    return Task::none();
+                                }
+                            }
+                        }
                         self.busy_action = true;
                         Task::perform(ipc::add_custom_mode(req), Message::CustomModeAdded)
                     }
@@ -101,6 +129,9 @@ impl NvPanelApp {
                 }
             }
             Message::RemoveCustomMode(idx) => {
+                if self.busy_action {
+                    return Task::none();
+                }
                 let Some(out_name) = self.selected_output.clone() else {
                     self.show_toast(ToastLevel::Error, "Nenhuma saida de video selecionada.");
                     return Task::none();
@@ -115,6 +146,17 @@ impl NvPanelApp {
                 self.busy_action = false;
                 match res {
                     Ok(()) => {
+                        let staged_is_custom = self.active_output().is_some_and(|out| {
+                            out.modes.iter().any(|m| {
+                                m.id == self.staged.display.selected_mode_id && m.is_custom
+                            })
+                        });
+                        if staged_is_custom {
+                            self.staged.display = self.applied.display.clone();
+                            self.failed_domains
+                                .remove(&crate::staged::ChangeDomain::Display);
+                            self.chart_caches.invalidate_monitor();
+                        }
                         self.show_toast(ToastLevel::Success, "Modo customizado removido.");
                         self.fetch_kde_snapshot_task()
                     }

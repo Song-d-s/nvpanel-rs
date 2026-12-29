@@ -48,6 +48,7 @@ pub(crate) struct BatchApplyProgress {
     pub(crate) profile_saved: bool,
     pub(crate) boot_updated: bool,
     pub(crate) display_done: bool,
+    pub(crate) display_failed: bool,
     pub(crate) vibrance_done: bool,
     pub(crate) cal_done: bool,
     pub(crate) color_out_done: bool,
@@ -705,6 +706,12 @@ impl NvPanelApp {
                 ChangeDomain::Display,
             );
             self.failed_domains.remove(&ChangeDomain::Display);
+        } else if progress.display_failed && !persistence_pending {
+            if self.staged.display == plan.snapshot_for_apply.display {
+                self.staged.display = self.applied.display.clone();
+                self.chart_caches.invalidate_monitor();
+            }
+            self.failed_domains.remove(&ChangeDomain::Display);
         }
         if progress.vibrance_done {
             self.applied.color.vibrance = plan.snapshot_for_apply.color.vibrance;
@@ -752,7 +759,7 @@ impl NvPanelApp {
                 let done = match dom {
                     ChangeDomain::Tuning | ChangeDomain::Fan => progress.tuning_done,
                     ChangeDomain::VfCurve => progress.vf_done,
-                    ChangeDomain::Display => progress.display_done,
+                    ChangeDomain::Display => progress.display_done || progress.display_failed,
                     ChangeDomain::Color => color_complete,
                     ChangeDomain::ColorOutput => progress.color_out_done,
                     ChangeDomain::ThreeD => progress.three_d_done,
@@ -958,7 +965,15 @@ async fn execute_batch_apply(
             )
             .into());
         }
-        let chg = ipc::apply_mode(out_name.clone(), plan.mode_id).await?;
+        let chg = match ipc::apply_mode(out_name.clone(), plan.mode_id).await {
+            Ok(chg) => chg,
+            Err(err) => {
+                update_progress(&progress, |p| {
+                    p.display_failed = true;
+                });
+                return Err(err.into());
+            }
+        };
         update_progress(&progress, |p| {
             p.display_done = true;
             p.pending_display_change = Some(chg.clone());

@@ -350,8 +350,16 @@ impl NvPanelApp {
                         if out.color_range != ColorRangeKind::Unknown {
                             self.applied.color.color_range = out.color_range;
                         }
-                        if !disp_dirty {
+                        let staged_mode_missing = !self.staged.display.selected_mode_id.is_empty()
+                            && !out
+                                .modes
+                                .iter()
+                                .any(|m| m.id == self.staged.display.selected_mode_id);
+                        if !disp_dirty || staged_mode_missing {
                             self.staged.display = self.applied.display.clone();
+                            if staged_mode_missing {
+                                self.failed_domains.remove(&ChangeDomain::Display);
+                            }
                         }
                         if !color_dirty {
                             self.staged.color.vibrance = self.applied.color.vibrance;
