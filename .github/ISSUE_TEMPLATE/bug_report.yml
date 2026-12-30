@@ -1,0 +1,83 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected behavior in nvpanel-rs.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide your system details and logs so maintainers can reproduce or diagnose the issue.
+
+  - type: input
+    id: distro_kernel
+    attributes:
+      label: Distribution and Kernel
+      description: Output of `uname -r` and `/etc/os-release` name.
+      placeholder: "CachyOS / Arch Linux, 6.18.68-1-cachyos-lts"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_model
+    attributes:
+      label: NVIDIA GPU Model
+      description: Output of `nvidia-smi --query-gpu=name,vbios_version --format=csv,noheader`.
+      placeholder: "NVIDIA GeForce GTX 1060 6GB (VBIOS 86.06.45.00.02)"
+    validations:
+      required: true
+
+  - type: input
+    id: driver_version
+    attributes:
+      label: NVIDIA Driver Version
+      description: Exact version from `/proc/driver/nvidia/version` or `nvidia-smi`.
+      placeholder: "580.196.11"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: driver_stack
+    attributes:
+      label: NVIDIA Kernel Module Type
+      options:
+        - Proprietary (`nvidia`)
+        - Open Kernel Module (`nvidia-open`)
+        - Unknown
+    validations:
+      required: true
+
+  - type: input
+    id: compositor
+    attributes:
+      label: Wayland Compositor and Version
+      description: Desktop environment / compositor and version (e.g. `kwin_wayland --version`).
+      placeholder: "KDE Plasma 6 (kwin 6.8.4, Wayland)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Command or UI Action Executed
+      description: Exact CLI command or UI steps that triggered the issue.
+      placeholder: |
+        1. Run `nvpanel-cli ...` or open `nvpanel-ui` -> ...
+        2. Click Apply
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs and Diagnostics
+      description: Paste output from `nvpanel-cli status`, `nvpanel-cli logs --daemon`, `nvpanel-cli logs --kde`, `journalctl -u nvpanel-daemon.service -n 80`, or `journalctl --user -u nvpanel-kde.service -n 80`.
+      render: text
+    validations:
+      required: false
