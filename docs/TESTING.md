@@ -2,7 +2,7 @@
 
 This guide covers headless unit and E2E testing, fault injection with `FaultInjectingBackend`, and manual `#[ignore]` live hardware smoke probes in `nvpanel-rs`.
 
-Note: This repository does not currently include a `CONTRIBUTING.md` file, so this document stands alone under `docs/TESTING.md`.
+For general contributor setup, verification commands, and mandatory hardware/privilege safety rules, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## 1. Headless Unit, E2E, and CI Gate
 
