@@ -16,7 +16,7 @@ use nvpanel_core::{
     MAX_EDID_CUSTOM_MODES_PER_OUTPUT,
 };
 use std::collections::BTreeMap;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub const DEFAULT_EDID_MODES_CONFIG_PATH: &str = "/etc/nvpanel/edid-modes.conf";
 pub const DEFAULT_EDID_ORIG_CACHE_DIR: &str = "/var/lib/nvpanel/edid-orig";
@@ -301,17 +301,43 @@ impl EdidOverrideManager {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let paths = find_connector_paths(
+        let paths = match find_connector_paths(
             &self.cfg.drm_sysfs_root,
             &self.cfg.dri_debugfs_root,
             output_name,
-        )?;
-        ensure_debugfs_writable(&paths.edid_override_debugfs)?;
-        reset_edid_override_kernel(&paths)?;
+        ) {
+            Ok(paths) => Some(paths),
+            Err(EdidOverrideError::ConnectorNotFound { output, sysfs_root }) => {
+                // Se o conector foi desconectado ou movido de porta, ainda permitimos
+                // limpar modos orfaos persistidos em `edid-modes.conf`.
+                let mut all = load_persisted_modes(&self.cfg.modes_config_path)?;
+                if all.remove(output_name).is_some() {
+                    save_persisted_modes(&self.cfg.modes_config_path, &all)?;
+                    warn!(
+                        output = output_name,
+                        "conector DRM ausente ao executar reset_output; modos persistidos removidos de edid-modes.conf"
+                    );
+                    return Ok(());
+                }
+                return Err(EdidOverrideError::ConnectorNotFound { output, sysfs_root });
+            }
+            Err(err) => return Err(err),
+        };
+
+        if let Some(paths) = paths {
+            ensure_debugfs_writable(&paths.edid_override_debugfs)?;
+            reset_edid_override_kernel(&paths)?;
+        }
 
         let mut all = load_persisted_modes(&self.cfg.modes_config_path)?;
         all.remove(output_name);
-        save_persisted_modes(&self.cfg.modes_config_path, &all)?;
+        if let Err(err) = save_persisted_modes(&self.cfg.modes_config_path, &all) {
+            error!(
+                output = output_name,
+                "edid_override foi resetado no kernel, mas falhou ao atualizar edid-modes.conf (possivel divergencia ate o proximo boot): {err}"
+            );
+            return Err(err);
+        }
 
         info!(
             output = output_name,
@@ -320,9 +346,72 @@ impl EdidOverrideManager {
         Ok(())
     }
 
+    /// Retorna `true` se houver ao menos um modo EDID customizado persistido em disco.
+    pub fn has_persisted_modes(&self) -> bool {
+        let _guard = match self.lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        load_persisted_modes(&self.cfg.modes_config_path)
+            .map(|all| all.values().any(|modes| !modes.is_empty()))
+            .unwrap_or(false)
+    }
+
+    /// Restaura no kernel (best-effort) o EDID original de todas as saidas com modos
+    /// persistidos em `edid-modes.conf`, sem remover a configuracao em disco.
+    /// Usado por `nvpanel-daemon --reset` (`ExecStopPost`).
+    pub fn reset_all_persisted_kernel_overrides(&self) -> usize {
+        let _guard = match self.lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let all = match load_persisted_modes(&self.cfg.modes_config_path) {
+            Ok(map) => map,
+            Err(err) => {
+                warn!("falha ao ler modos EDID persistidos durante --reset: {err}");
+                return 0;
+            }
+        };
+        let mut reset_count = 0usize;
+        for (output, modes) in all {
+            if modes.is_empty() {
+                continue;
+            }
+            let Ok(paths) = find_connector_paths(
+                &self.cfg.drm_sysfs_root,
+                &self.cfg.dri_debugfs_root,
+                &output,
+            ) else {
+                continue;
+            };
+            if ensure_debugfs_writable(&paths.edid_override_debugfs).is_err() {
+                continue;
+            }
+            match reset_edid_override_kernel(&paths) {
+                Ok(()) => {
+                    info!(
+                        output = %output,
+                        "edid_override restaurado para hardware original durante --reset"
+                    );
+                    reset_count += 1;
+                }
+                Err(err) => {
+                    warn!(
+                        output = %output,
+                        "falha ao restaurar edid_override durante --reset: {err}"
+                    );
+                }
+            }
+        }
+        reset_count
+    }
+
     /// Reaplica modos EDID salvos em `/etc/nvpanel/edid-modes.conf` durante o boot
     /// (best-effort por saida para nao impedir a subida do daemon caso o monitor mude).
-    pub fn reapply_persisted_on_startup(&self) {
+    /// Valida cada modo contra os limites EDID do monitor fisicamente conectado antes
+    /// de injeta-lo, descartando modos incompativeis (ex.: apos troca de monitor).
+    /// Retorna a quantidade de saidas que receberam override aplicado com sucesso.
+    pub fn reapply_persisted_on_startup(&self) -> usize {
         let _guard = match self.lock.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -331,9 +420,10 @@ impl EdidOverrideManager {
             Ok(map) => map,
             Err(err) => {
                 warn!("falha ao ler modos EDID persistidos no startup: {err}");
-                return;
+                return 0;
             }
         };
+        let mut applied_outputs = 0usize;
         for (output, modes) in all {
             if modes.is_empty() {
                 continue;
@@ -360,22 +450,47 @@ impl EdidOverrideManager {
                     continue;
                 }
             };
-            match build_edid_with_custom_modes(&hw_edid, &modes)
+
+            let mut valid_modes = Vec::with_capacity(modes.len());
+            for mode in modes {
+                if let Err(err) = validate_against_hw_edid(&mode, &hw_edid) {
+                    warn!(
+                        output = %output,
+                        width = mode.width,
+                        height = mode.height,
+                        refresh_mhz = mode.refresh_mhz,
+                        "modo EDID persistido ignorado no startup por exceder limites do monitor atual: {err}"
+                    );
+                } else {
+                    valid_modes.push(mode);
+                }
+            }
+            if valid_modes.is_empty() {
+                warn!(
+                    output = %output,
+                    "nenhum modo EDID persistido compativel com o monitor atual no startup; override ignorado"
+                );
+                continue;
+            }
+
+            match build_edid_with_custom_modes(&hw_edid, &valid_modes)
                 .map_err(EdidOverrideError::from)
                 .and_then(|blob| apply_edid_override_bytes(&paths, &blob))
             {
                 Ok(()) => {
                     info!(
                         output = %output,
-                        count = modes.len(),
+                        count = valid_modes.len(),
                         "modos customizados EDID reaplicados no startup"
                     );
+                    applied_outputs += 1;
                 }
                 Err(err) => {
                     warn!(output = %output, "falha ao reaplicar modos EDID no startup: {err}");
                 }
             }
         }
+        applied_outputs
     }
 
     fn load_or_capture_hw_edid(
@@ -402,7 +517,8 @@ impl EdidOverrideManager {
         }
 
         // Garante que estamos capturando o EDID real de hardware (sem override previo).
-        let _ = reset_edid_override_kernel(paths);
+        // Nao ignora erro de reset para evitar envenenar o cache com um EDID ja sobrescrito.
+        reset_edid_override_kernel(paths)?;
         let fresh = fs::read(&paths.edid_sysfs).map_err(|source| EdidOverrideError::Io {
             path: paths.edid_sysfs.display().to_string(),
             source,
@@ -431,6 +547,7 @@ fn find_connector_paths(
         source,
     })?;
     let suffix = format!("-{output_name}");
+    let mut candidates: Vec<(u8, u32, ConnectorSysPaths)> = Vec::new();
 
     for entry_res in entries {
         let Ok(entry) = entry_res else {
@@ -465,13 +582,37 @@ fn find_connector_paths(
             .join(output_name)
             .join("edid_override");
 
-        return Ok(ConnectorSysPaths {
-            card_num: card_num_str.to_owned(),
-            edid_sysfs,
-            status_sysfs,
-            card_uevent,
-            edid_override_debugfs,
-        });
+        let is_connected = fs::read_to_string(&status_sysfs)
+            .map(|s| s.trim().eq_ignore_ascii_case("connected"))
+            .unwrap_or(false);
+        let has_edid_payload = fs::read(&edid_sysfs)
+            .map(|b| b.len() >= 128)
+            .unwrap_or(false);
+        // Prioridade (menor e melhor):
+        // 0 = conectado + EDID >= 128 bytes; 1 = EDID >= 128 bytes ou conectado; 2 = fallback.
+        let priority = match (is_connected, has_edid_payload) {
+            (true, true) => 0u8,
+            (true, false) | (false, true) => 1u8,
+            (false, false) => 2u8,
+        };
+        let card_num_sort = card_num_str.parse::<u32>().unwrap_or(u32::MAX);
+
+        candidates.push((
+            priority,
+            card_num_sort,
+            ConnectorSysPaths {
+                card_num: card_num_str.to_owned(),
+                edid_sysfs,
+                status_sysfs,
+                card_uevent,
+                edid_override_debugfs,
+            },
+        ));
+    }
+
+    candidates.sort_by_key(|(prio, card_num, _)| (*prio, *card_num));
+    if let Some((_, _, best)) = candidates.into_iter().next() {
+        return Ok(best);
     }
 
     Err(EdidOverrideError::ConnectorNotFound {
@@ -838,6 +979,14 @@ struct DrmModeProperty {
     blob_ids: *mut u32,
 }
 
+/// Decodifica um buffer C de tamanho fixo (`[c_char; N]`) de forma estritamente limitada
+/// ao comprimento do slice, sem depender de terminacao NUL para evitar leitura fora dos limites.
+fn c_char_array_to_string(buf: &[c_char]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let bytes: Vec<u8> = buf[..len].iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Consulta dinamicamente via `libdrm.so.2` se o conector DRM expoe a propriedade KMS
 /// `"scaling mode"` (GPU Scaling via KMS) e quais valores enum ela aceita.
 fn probe_kms_scaling_mode(card_num: &str, output_name: &str) -> (bool, Vec<String>) {
@@ -920,7 +1069,7 @@ fn probe_kms_scaling_mode(card_num: &str, output_name: &str) -> (bool, Vec<Strin
                             continue;
                         }
                         let prop = &*prop_ptr;
-                        let prop_name = CStr::from_ptr(prop.name.as_ptr()).to_string_lossy();
+                        let prop_name = c_char_array_to_string(&prop.name);
                         if prop_name.eq_ignore_ascii_case("scaling mode") {
                             let mut modes = Vec::new();
                             if prop.count_enums > 0 && !prop.enums.is_null() {
@@ -929,9 +1078,7 @@ fn probe_kms_scaling_mode(card_num: &str, output_name: &str) -> (bool, Vec<Strin
                                     prop.count_enums as usize,
                                 );
                                 for e in enums {
-                                    let ename = CStr::from_ptr(e.name.as_ptr())
-                                        .to_string_lossy()
-                                        .into_owned();
+                                    let ename = c_char_array_to_string(&e.name);
                                     if !ename.is_empty() {
                                         modes.push(ename);
                                     }
@@ -1142,5 +1289,296 @@ mod tests {
         assert_eq!(caps.max_native_pclk_khz, 325_080);
         assert_eq!(caps.max_non_native_refresh_mhz, 75_029);
         assert!(caps.native_matched_available);
+    }
+
+    fn make_60hz_edid_different_monitor() -> Vec<u8> {
+        let mut edid = make_valid_256_edid();
+        // Bytes 8..18 diferentes (outro fabricante/modelo).
+        edid[8..18].copy_from_slice(&[0x1E, 0x6D, 0x01, 0x02, 1, 2, 3, 4, 0x10, 0x20]);
+        // Range Limits 0xFD: 50-60 Hz, 30-80 kHz, 170 MHz.
+        edid[72..82].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x00, 50, 60, 30, 80, 17]);
+        let s0: u32 = edid[..127].iter().map(|&b| u32::from(b)).sum();
+        edid[127] = ((256 - (s0 % 256)) % 256) as u8;
+        edid
+    }
+
+    #[test]
+    fn reapply_persisted_on_startup_filters_out_of_range_modes_after_monitor_swap() {
+        let root = TempDir::new("startup_swap");
+        let sysfs = root.0.join("sys_drm");
+        let debugfs = root.0.join("debug_dri");
+        let conn_dir = sysfs.join("card1-DP-1");
+        let card_dir = sysfs.join("card1");
+        let dbg_conn = debugfs.join("1").join("DP-1");
+        fs::create_dir_all(&conn_dir).unwrap();
+        fs::create_dir_all(&card_dir).unwrap();
+        fs::create_dir_all(&dbg_conn).unwrap();
+
+        let edid_180 = make_valid_256_edid();
+        fs::write(conn_dir.join("edid"), &edid_180).unwrap();
+        fs::write(conn_dir.join("status"), b"connected").unwrap();
+        fs::write(card_dir.join("uevent"), b"").unwrap();
+        fs::write(dbg_conn.join("edid_override"), b"").unwrap();
+
+        let mgr = EdidOverrideManager::new(EdidOverrideConfig {
+            modes_config_path: root.0.join("edid-modes.conf"),
+            orig_cache_dir: root.0.join("edid-orig"),
+            drm_sysfs_root: sysfs,
+            dri_debugfs_root: debugfs,
+        });
+
+        // Persiste um modo 180 Hz (incompativel com monitor 60 Hz) e um 60 Hz (compativel).
+        mgr.add_custom_mode(&CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1280,
+            height: 1080,
+            refresh_mhz: 180_000,
+            timing: TimingStandard::ReducedV2,
+        })
+        .unwrap();
+        mgr.add_custom_mode(&CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1024,
+            height: 768,
+            refresh_mhz: 60_000,
+            timing: TimingStandard::ReducedV2,
+        })
+        .unwrap();
+
+        // Troca o monitor fisico na mesma porta por um painel 60 Hz (80 kHz max).
+        let edid_60 = make_60hz_edid_different_monitor();
+        fs::write(conn_dir.join("edid"), &edid_60).unwrap();
+        fs::write(dbg_conn.join("edid_override"), b"").unwrap();
+
+        let applied = mgr.reapply_persisted_on_startup();
+        assert_eq!(applied, 1);
+
+        // Apenas o modo 60 Hz deve ter sido gravado no bloco DisplayID (1 descritor = 20 bytes).
+        let written = fs::read(dbg_conn.join("edid_override")).unwrap();
+        assert_eq!(written.len(), 384);
+        let did_block = &written[256..384];
+        assert_eq!(did_block[0], 0x70);
+        assert_eq!(
+            did_block[7], 20,
+            "somente 1 modo compativel deve ser injetado"
+        );
+
+        // Se todos os modos salvos excederem o novo monitor, nenhum override e aplicado.
+        fs::write(
+            &mgr.cfg.modes_config_path,
+            "DP-1 1280 1080 180000 cvt-rb2\n",
+        )
+        .unwrap();
+        fs::write(dbg_conn.join("edid_override"), b"sentinel").unwrap();
+        assert_eq!(mgr.reapply_persisted_on_startup(), 0);
+        assert_eq!(
+            fs::read(dbg_conn.join("edid_override")).unwrap(),
+            b"sentinel"
+        );
+    }
+
+    #[test]
+    fn load_or_capture_hw_edid_propagates_reset_error_and_does_not_poison_cache() {
+        let root = TempDir::new("reset_err_cache");
+        let sysfs = root.0.join("sys_drm");
+        let debugfs = root.0.join("debug_dri");
+        let conn_dir = sysfs.join("card1-DP-1");
+        let card_dir = sysfs.join("card1");
+        let dbg_conn = debugfs.join("1").join("DP-1");
+        fs::create_dir_all(&conn_dir).unwrap();
+        fs::create_dir_all(&card_dir).unwrap();
+        fs::create_dir_all(&dbg_conn).unwrap();
+
+        let hw_edid = make_valid_256_edid();
+        fs::write(conn_dir.join("edid"), &hw_edid).unwrap();
+        // `status` como diretorio forca erro de E/S em `trigger_drm_reprobe` durante reset.
+        fs::create_dir_all(conn_dir.join("status")).unwrap();
+        fs::write(card_dir.join("uevent"), b"").unwrap();
+        fs::write(dbg_conn.join("edid_override"), b"").unwrap();
+
+        let cache_dir = root.0.join("edid-orig");
+        let mgr = EdidOverrideManager::new(EdidOverrideConfig {
+            modes_config_path: root.0.join("edid-modes.conf"),
+            orig_cache_dir: cache_dir.clone(),
+            drm_sysfs_root: sysfs,
+            dri_debugfs_root: debugfs,
+        });
+
+        let res = mgr.add_custom_mode(&CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1024,
+            height: 768,
+            refresh_mhz: 120_000,
+            timing: TimingStandard::ReducedV2,
+        });
+        assert!(matches!(res, Err(EdidOverrideError::Io { .. })));
+        assert!(
+            !cache_dir.join("DP-1.bin").exists(),
+            "cache de EDID original nao pode ser gravado quando reset falha"
+        );
+    }
+
+    #[test]
+    fn add_custom_mode_rolls_back_kernel_when_persist_fails() {
+        let root = TempDir::new("persist_rollback");
+        let sysfs = root.0.join("sys_drm");
+        let debugfs = root.0.join("debug_dri");
+        let conn_dir = sysfs.join("card1-DP-1");
+        let card_dir = sysfs.join("card1");
+        let dbg_conn = debugfs.join("1").join("DP-1");
+        fs::create_dir_all(&conn_dir).unwrap();
+        fs::create_dir_all(&card_dir).unwrap();
+        fs::create_dir_all(&dbg_conn).unwrap();
+
+        let hw_edid = make_valid_256_edid();
+        fs::write(conn_dir.join("edid"), &hw_edid).unwrap();
+        fs::write(conn_dir.join("status"), b"connected").unwrap();
+        fs::write(card_dir.join("uevent"), b"").unwrap();
+        fs::write(dbg_conn.join("edid_override"), b"").unwrap();
+
+        // Diretorio pai somente leitura (0555): `load_persisted_modes` recebe NotFound -> Ok(vazio),
+        // `apply_edid_override_bytes` grava no kernel e `save_persisted_modes` falha ao criar .tmp,
+        // devendo disparar rollback automatico para `"reset"` no kernel.
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = root.0.join("ro_etc");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mgr_ro = EdidOverrideManager::new(EdidOverrideConfig {
+            modes_config_path: ro_dir.join("edid-modes.conf"),
+            orig_cache_dir: root.0.join("edid-orig"),
+            drm_sysfs_root: sysfs.clone(),
+            dri_debugfs_root: debugfs.clone(),
+        });
+        let res = mgr_ro.add_custom_mode(&CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1024,
+            height: 768,
+            refresh_mhz: 120_000,
+            timing: TimingStandard::ReducedV2,
+        });
+        // Restaura permissao antes das assercoes para garantir limpeza no Drop.
+        let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+        assert!(matches!(res, Err(EdidOverrideError::Io { .. })));
+        assert_eq!(
+            fs::read(dbg_conn.join("edid_override")).unwrap(),
+            b"reset",
+            "kernel deve ser revertido para 'reset' quando persistencia falha"
+        );
+    }
+
+    #[test]
+    fn reset_output_cleans_persisted_modes_when_connector_disconnected_and_resets_all() {
+        let root = TempDir::new("reset_disconnected");
+        let sysfs = root.0.join("sys_drm");
+        let debugfs = root.0.join("debug_dri");
+        let conn_dir = sysfs.join("card1-DP-1");
+        let card_dir = sysfs.join("card1");
+        let dbg_conn = debugfs.join("1").join("DP-1");
+        fs::create_dir_all(&conn_dir).unwrap();
+        fs::create_dir_all(&card_dir).unwrap();
+        fs::create_dir_all(&dbg_conn).unwrap();
+
+        let hw_edid = make_valid_256_edid();
+        fs::write(conn_dir.join("edid"), &hw_edid).unwrap();
+        fs::write(conn_dir.join("status"), b"connected").unwrap();
+        fs::write(card_dir.join("uevent"), b"").unwrap();
+        fs::write(dbg_conn.join("edid_override"), b"").unwrap();
+
+        let cfg_path = root.0.join("edid-modes.conf");
+        let mgr = EdidOverrideManager::new(EdidOverrideConfig {
+            modes_config_path: cfg_path.clone(),
+            orig_cache_dir: root.0.join("edid-orig"),
+            drm_sysfs_root: sysfs.clone(),
+            dri_debugfs_root: debugfs,
+        });
+
+        mgr.add_custom_mode(&CustomModeRequest {
+            output_name: String::from("DP-1"),
+            width: 1024,
+            height: 768,
+            refresh_mhz: 120_000,
+            timing: TimingStandard::NativeMatched,
+        })
+        .unwrap();
+        assert!(mgr.has_persisted_modes());
+
+        // `--reset` restaura kernel sem apagar `edid-modes.conf`.
+        assert_eq!(mgr.reset_all_persisted_kernel_overrides(), 1);
+        assert_eq!(fs::read(dbg_conn.join("edid_override")).unwrap(), b"reset");
+        assert!(mgr.has_persisted_modes());
+
+        // Remove o conector fisico e verifica limpeza de modos orfaos via `reset_output`.
+        fs::remove_dir_all(&conn_dir).unwrap();
+        mgr.reset_output("DP-1").unwrap();
+        assert!(!mgr.has_persisted_modes());
+
+        // Nova chamada para saida inexistente sem modos persistidos deve retornar ConnectorNotFound.
+        assert!(matches!(
+            mgr.reset_output("DP-1"),
+            Err(EdidOverrideError::ConnectorNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn find_connector_paths_prefers_connected_card_on_multigpu() {
+        let root = TempDir::new("multigpu");
+        let sysfs = root.0.join("sys_drm");
+        let debugfs = root.0.join("debug_dri");
+
+        // card0 (iGPU): DP-1 desconectado com arquivo `edid` vazio (0 bytes).
+        let c0 = sysfs.join("card0-DP-1");
+        fs::create_dir_all(&c0).unwrap();
+        fs::write(c0.join("edid"), b"").unwrap();
+        fs::write(c0.join("status"), b"disconnected\n").unwrap();
+
+        // card1 (dGPU): DP-1 conectado com EDID real de 256 bytes.
+        let c1 = sysfs.join("card1-DP-1");
+        fs::create_dir_all(&c1).unwrap();
+        fs::write(c1.join("edid"), make_valid_256_edid()).unwrap();
+        fs::write(c1.join("status"), b"connected\n").unwrap();
+
+        let paths = find_connector_paths(&sysfs, &debugfs, "DP-1").unwrap();
+        assert_eq!(paths.card_num, "1");
+        assert_eq!(paths.edid_sysfs, c1.join("edid"));
+    }
+
+    #[test]
+    fn load_persisted_modes_ignores_malformed_lines_and_caps_max_modes() {
+        let root = TempDir::new("malformed_conf");
+        let cfg = root.0.join("edid-modes.conf");
+        let content = "\
+# comentario
+linha_incompleta DP-1 1280
+DP-1 1280 1080 180000 timing_invalido
+DP-1 abc 1080 180000 native
+DP-1 100 100 180000 native
+DP-1 1024 768 120000 native
+DP-1 1280 960 144000 cvt-rb2
+DP-1 1280 1024 144000 reduced
+DP-1 1280 1080 165000 full
+DP-1 1440 1080 180000 native
+DP-1 1600 1080 180000 native
+";
+        fs::write(&cfg, content).unwrap();
+        let map = load_persisted_modes(&cfg).unwrap();
+        let modes = map.get("DP-1").unwrap();
+        assert_eq!(modes.len(), MAX_EDID_CUSTOM_MODES_PER_OUTPUT);
+        assert_eq!(modes[0].timing, TimingStandard::NativeMatched);
+        assert_eq!(modes[1].timing, TimingStandard::ReducedV2);
+        assert_eq!(modes[2].timing, TimingStandard::Reduced);
+        assert_eq!(modes[3].timing, TimingStandard::Full);
+    }
+
+    #[test]
+    fn c_char_array_to_string_handles_unterminated_and_nul_buffers() {
+        let mut with_nul = [0 as c_char; 32];
+        for (i, &b) in b"scaling mode".iter().enumerate() {
+            with_nul[i] = b as c_char;
+        }
+        assert_eq!(c_char_array_to_string(&with_nul), "scaling mode");
+
+        let unterminated = [b'X' as c_char; 32];
+        assert_eq!(c_char_array_to_string(&unterminated), "X".repeat(32));
     }
 }

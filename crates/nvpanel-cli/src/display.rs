@@ -563,6 +563,29 @@ fn default_color_source_label(target: ColorProfileTarget) -> &'static str {
     }
 }
 
+/// Determina se um erro de `AddEdidCustomMode` no `org.nvpanel.Daemon` permite fallback
+/// seguro para o `nvpanel-kde` (daemon/metodo/debugfs indisponiveis).
+/// Nunca permite fallback em `AccessDenied` ou `AuthFailed`, evitando mascarar negacao
+/// ou indisponibilidade fail-closed do Polkit.
+fn should_fallback_edid_to_kde(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(_) => true,
+        zbus::Error::FDO(fdo_err) => match fdo_err.as_ref() {
+            zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_) => false,
+            zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::UnknownMethod(_) => true,
+            zbus::fdo::Error::Failed(msg) => {
+                msg.contains("DebugfsUnavailable")
+                    || msg.contains("edid_override indisponivel")
+                    || msg.contains("debugfs")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn kde_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
     format_dbus_error(
         "org.nvpanel.Kde",
@@ -818,13 +841,7 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                         }
                     }
                     Err(err) => {
-                        let msg = err.to_string();
-                        if !msg.contains("ServiceUnknown")
-                            && !msg.contains("NameHasNoOwner")
-                            && !msg.contains("DebugfsUnavailable")
-                            && !msg.contains("edid_override indisponivel")
-                            && !msg.contains("UnknownMethod")
-                        {
+                        if !should_fallback_edid_to_kde(&err) {
                             return Err(format_dbus_error(
                                 "org.nvpanel.Daemon",
                                 "systemctl status nvpanel-daemon.service",
@@ -1482,5 +1499,32 @@ mod tests {
         let pending_text = format_pending_output(&pending);
         assert!(pending_text.contains("nvpanel-cli display confirm disp-abc-1"));
         assert!(pending_text.contains("nvpanel-cli display revert"));
+    }
+
+    #[test]
+    fn should_fallback_edid_to_kde_never_masks_polkit_access_denied() {
+        let polkit_denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from("autorizacao Polkit negada"),
+        )));
+        let polkit_unavailable = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from(
+                "falha ao consultar autoridade Polkit (fail-closed): ServiceUnknown org.freedesktop.PolicyKit1",
+            ),
+        )));
+        let auth_failed = zbus::Error::FDO(Box::new(zbus::fdo::Error::AuthFailed(String::from(
+            "auth failed",
+        ))));
+        assert!(!should_fallback_edid_to_kde(&polkit_denied));
+        assert!(!should_fallback_edid_to_kde(&polkit_unavailable));
+        assert!(!should_fallback_edid_to_kde(&auth_failed));
+
+        let service_unknown = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+            String::from("org.nvpanel.Daemon"),
+        )));
+        let debugfs_unavail = zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed(String::from(
+            "debugfs edid_override indisponivel",
+        ))));
+        assert!(should_fallback_edid_to_kde(&service_unknown));
+        assert!(should_fallback_edid_to_kde(&debugfs_unavail));
     }
 }

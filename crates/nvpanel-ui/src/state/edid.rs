@@ -44,19 +44,18 @@ pub fn read_output_edid_bytes(output_name: &str) -> Option<Vec<u8>> {
             Ok(bytes) => {
                 debug!(
                     output = output_name,
+                    path = %edid_path.display(),
                     bytes = bytes.len(),
-                    "arquivo EDID vazio ou incompleto"
+                    "arquivo EDID vazio ou incompleto; verificando outros cards DRM"
                 );
-                return None;
             }
             Err(err) => {
                 warn!(
                     error = %err,
                     output = output_name,
                     path = %edid_path.display(),
-                    "falha ao ler arquivo EDID da saida"
+                    "falha ao ler arquivo EDID da saida; verificando outros cards DRM"
                 );
-                return None;
             }
         }
     }

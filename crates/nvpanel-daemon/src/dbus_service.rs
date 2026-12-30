@@ -798,7 +798,7 @@ impl DaemonState {
                 req.width,
                 req.height,
                 req.refresh_mhz,
-                req.timing.as_kscreen_str()
+                req.timing.as_config_str()
             ),
         );
         Ok(())

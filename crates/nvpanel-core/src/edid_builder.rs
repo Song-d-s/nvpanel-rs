@@ -487,17 +487,20 @@ fn quantize_displayid_pclk_10khz(
     let mut pclk_10khz = ((ideal_10khz_num + (denom / 2)) / denom).max(1);
 
     if let Some(limit_hz) = max_v_hz.filter(|&v| v > 0) {
-        let limit_hz_u128 = u128::from(limit_hz);
-        while pclk_10khz > 1 && pclk_10khz.saturating_mul(10_000) > limit_hz_u128 * total_pixels {
-            pclk_10khz -= 1;
-        }
+        let max_pclk = u128::from(limit_hz)
+            .saturating_mul(total_pixels)
+            .checked_div(10_000)
+            .unwrap_or(1)
+            .max(1);
+        pclk_10khz = pclk_10khz.min(max_pclk);
     }
     if let Some(limit_hfreq) = max_hfreq_hz.filter(|&h| h > 0) {
-        let limit_h_u128 = u128::from(limit_hfreq);
-        let h_tot_u128 = u128::from(h_total);
-        while pclk_10khz > 1 && pclk_10khz.saturating_mul(10_000) > limit_h_u128 * h_tot_u128 {
-            pclk_10khz -= 1;
-        }
+        let max_pclk = u128::from(limit_hfreq)
+            .saturating_mul(u128::from(h_total))
+            .checked_div(10_000)
+            .unwrap_or(1)
+            .max(1);
+        pclk_10khz = pclk_10khz.min(max_pclk);
     }
     if let Some(limit_pclk_khz) = max_pclk_khz.filter(|&p| p > 0) {
         let max_10khz = u128::from(limit_pclk_khz / 10);
@@ -1257,5 +1260,23 @@ mod tests {
             req(1600, 1080, 180, TimingStandard::NativeMatched),
         ];
         assert!(build_edid_with_custom_modes(&base, &too_many).is_err());
+    }
+
+    #[test]
+    fn quantize_displayid_pclk_10khz_clamps_extreme_limits_in_o1() {
+        // 4K@540Hz com teto max_v_hz = 60 deve ser clampado imediatamente em O(1)
+        // garantindo actual_refresh <= 60 Hz e h_freq <= max_hfreq_hz.
+        let pclk = quantize_displayid_pclk_10khz(
+            4000,
+            2250,
+            540_000,
+            Some(60),
+            Some(140_000),
+            Some(600_000),
+        )
+        .unwrap();
+        assert!(u128::from(pclk) * 10_000 <= 60u128 * 4000 * 2250);
+        assert!(u128::from(pclk) * 10_000 <= 140_000u128 * 4000);
+        assert!(u64::from(pclk) * 10 <= 600_000);
     }
 }

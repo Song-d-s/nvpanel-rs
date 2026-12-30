@@ -483,29 +483,34 @@ impl IpcClient {
     }
 
     pub async fn add_custom_mode(&self, req: CustomModeRequest) -> Result<(), String> {
+        enum EdidAddOutcome {
+            Applied,
+            FallbackToKde,
+        }
+
         let edid_res = self
             .run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
-                let (_conn, proxy) = self.connect_daemon().await?;
-                proxy
-                    .add_edid_custom_mode(&req)
-                    .await
-                    .map_err(|err| daemon_err("falha ao injetar modo EDID customizado", err))
+                let (_conn, proxy) = match self.connect_daemon().await {
+                    Ok(pair) => pair,
+                    Err(_) => return Ok(EdidAddOutcome::FallbackToKde),
+                };
+                match proxy.add_edid_custom_mode(&req).await {
+                    Ok(()) => Ok(EdidAddOutcome::Applied),
+                    Err(err) if should_fallback_edid_to_kde(&err) => {
+                        Ok(EdidAddOutcome::FallbackToKde)
+                    }
+                    Err(err) => Err(daemon_err("falha ao injetar modo EDID customizado", err)),
+                }
             })
             .await;
 
         match edid_res {
-            Ok(()) => {
+            Ok(EdidAddOutcome::Applied) => {
                 // Aguarda brevemente o KWin processar o uevent DRM change antes do refresh.
                 tokio::time::sleep(Duration::from_millis(850)).await;
                 Ok(())
             }
-            Err(err)
-                if err.contains("indisponivel")
-                    || err.contains("ServiceUnknown")
-                    || err.contains("UnknownMethod")
-                    || err.contains("debugfs")
-                    || err.contains("conectar no System D-Bus") =>
-            {
+            Ok(EdidAddOutcome::FallbackToKde) => {
                 self.run_kde_call(WRITE_TIMEOUT, async {
                     let (_conn, proxy) = self.connect_kde().await?;
                     proxy
@@ -700,6 +705,29 @@ impl IpcCallError {
     }
 }
 
+/// Determina se um erro de `AddEdidCustomMode` no `org.nvpanel.Daemon` permite fallback
+/// seguro para o `nvpanel-kde` (daemon/metodo/debugfs indisponiveis).
+/// Nunca permite fallback em `AccessDenied` ou `AuthFailed`, evitando mascarar negacao
+/// ou indisponibilidade fail-closed do Polkit.
+pub(crate) fn should_fallback_edid_to_kde(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(_) => true,
+        zbus::Error::FDO(fdo_err) => match fdo_err.as_ref() {
+            zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_) => false,
+            zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::UnknownMethod(_) => true,
+            zbus::fdo::Error::Failed(msg) => {
+                msg.contains("DebugfsUnavailable")
+                    || msg.contains("edid_override indisponivel")
+                    || msg.contains("debugfs")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub(crate) fn classify_zbus_error(
     service_label: &str,
     unit_hint: &str,
@@ -707,6 +735,24 @@ pub(crate) fn classify_zbus_error(
     err: zbus::Error,
 ) -> (String, bool) {
     let raw = err.to_string();
+
+    // Prioriza erros tipados de autorizacao (`AccessDenied`/`AuthFailed`) antes de qualquer
+    // heuristica textual: quando o servico Polkit esta fora do ar (fail-closed), o texto
+    // interno do `AccessDenied` pode citar `ServiceUnknown` de `org.freedesktop.PolicyKit1`,
+    // o que NAO significa que `org.nvpanel.Daemon` esteja indisponivel.
+    if matches!(&err, zbus::Error::FDO(fdo_err) if matches!(
+        fdo_err.as_ref(),
+        zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_)
+    )) {
+        if service_label == DAEMON_SERVICE {
+            return (
+                format!("{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"),
+                false,
+            );
+        }
+        return (format!("{action}: acesso negado ({raw})"), false);
+    }
+
     let is_transport = match &err {
         zbus::Error::InputOutput(_) => true,
         zbus::Error::FDO(fdo_err) => matches!(
@@ -738,19 +784,6 @@ pub(crate) fn classify_zbus_error(
             ),
             true,
         );
-    }
-
-    if matches!(&err, zbus::Error::FDO(fdo_err) if matches!(
-        fdo_err.as_ref(),
-        zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_)
-    )) {
-        if service_label == DAEMON_SERVICE {
-            return (
-                format!("{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"),
-                false,
-            );
-        }
-        return (format!("{action}: acesso negado ({raw})"), false);
     }
 
     (format!("{action}: {raw}"), is_transport)
@@ -1097,5 +1130,58 @@ mod tests {
     fn timeout_constants_preserve_polkit_hierarchy() {
         assert!(READ_TIMEOUT < WRITE_TIMEOUT);
         assert!(WRITE_TIMEOUT < POLKIT_WRITE_TIMEOUT);
+    }
+
+    #[test]
+    fn classify_zbus_error_prioritizes_access_denied_over_polkit_service_unknown() {
+        // Quando `org.freedesktop.PolicyKit1` esta indisponivel (fail-closed), o daemon retorna
+        // `AccessDenied` contendo `ServiceUnknown` na mensagem interna. Nao deve ser classificado
+        // como indisponibilidade do `org.nvpanel.Daemon` nem invalidar a conexao.
+        let polkit_unavailable = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from(
+                "falha ao consultar autoridade Polkit (fail-closed): org.freedesktop.DBus.Error.ServiceUnknown",
+            ),
+        )));
+        let (msg, invalidate) = classify_zbus_error(
+            DAEMON_SERVICE,
+            DAEMON_UNIT_HINT,
+            "falha ao injetar modo EDID customizado",
+            polkit_unavailable,
+        );
+        assert!(!invalidate);
+        assert!(msg.contains("Autorizacao Polkit negada"));
+        assert!(!msg.contains("indisponivel (verifique"));
+    }
+
+    #[test]
+    fn should_fallback_edid_to_kde_never_masks_polkit_denial_or_authority_unavailable() {
+        let polkit_denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from("autorizacao Polkit negada"),
+        )));
+        let polkit_fail_closed = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from(
+                "falha ao consultar autoridade Polkit (fail-closed): ServiceUnknown org.freedesktop.PolicyKit1",
+            ),
+        )));
+        let auth_failed = zbus::Error::FDO(Box::new(zbus::fdo::Error::AuthFailed(String::from(
+            "auth failed",
+        ))));
+        assert!(!should_fallback_edid_to_kde(&polkit_denied));
+        assert!(!should_fallback_edid_to_kde(&polkit_fail_closed));
+        assert!(!should_fallback_edid_to_kde(&auth_failed));
+
+        // Permite fallback apenas quando o proprio daemon/metodo/debugfs esta indisponivel.
+        let daemon_missing = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+            String::from("org.nvpanel.Daemon"),
+        )));
+        let unknown_method = zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
+            String::from("AddEdidCustomMode"),
+        )));
+        let debugfs_missing = zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed(String::from(
+            "debugfs edid_override indisponivel em '/sys/kernel/debug/dri/1/DP-1/edid_override'",
+        ))));
+        assert!(should_fallback_edid_to_kde(&daemon_missing));
+        assert!(should_fallback_edid_to_kde(&unknown_method));
+        assert!(should_fallback_edid_to_kde(&debugfs_missing));
     }
 }

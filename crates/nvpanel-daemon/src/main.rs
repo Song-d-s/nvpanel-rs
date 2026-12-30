@@ -279,6 +279,14 @@ fn run_reset_mode() {
                 error!("falha ao inicializar backend da GPU em --reset: {err}");
             }
         }
+        let edid_reset_count = EdidOverrideManager::new(EdidOverrideConfig::default())
+            .reset_all_persisted_kernel_overrides();
+        if edid_reset_count > 0 {
+            info!(
+                outputs = edid_reset_count,
+                "edid_override(s) restaurado(s) para hardware original em --reset"
+            );
+        }
     }
 
     let service_result = std::env::var("SERVICE_RESULT").ok();
@@ -460,12 +468,47 @@ async fn run_daemon() -> Result<()> {
 
     let edid_override = Arc::new(EdidOverrideManager::new(EdidOverrideConfig::default()));
     if !safe_mode_active && !using_fake_test_backend() {
+        let edid_has_modes = edid_override.has_persisted_modes();
+        let mut acquired_edid_lock = false;
+        if edid_has_modes && !boot_lock_active {
+            match watchdog::acquire_apply_lock(&watchdog_cfg.lock_path) {
+                Ok(()) => {
+                    boot_lock_active = true;
+                    acquired_edid_lock = true;
+                }
+                Err(err) => {
+                    warn!("falha ao criar applying.lock antes de reaplicar modos EDID no startup: {err}");
+                }
+            }
+        }
         let edid_startup = Arc::clone(&edid_override);
-        if let Err(err) = runtime
+        match runtime
             .spawn_blocking(move || edid_startup.reapply_persisted_on_startup())
             .await
         {
-            warn!("falha ao reaplicar modos customizados EDID no startup: {err}");
+            Ok(applied_outputs) => {
+                if acquired_edid_lock && applied_outputs == 0 {
+                    if let Err(lock_err) = watchdog::release_apply_lock(&watchdog_cfg.lock_path) {
+                        warn!(
+                            "falha ao liberar applying.lock apos startup sem EDID aplicado: {lock_err}"
+                        );
+                    } else {
+                        boot_lock_active = false;
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("falha ao reaplicar modos customizados EDID no startup: {err}");
+                if acquired_edid_lock {
+                    if let Err(lock_err) = watchdog::release_apply_lock(&watchdog_cfg.lock_path) {
+                        warn!(
+                            "falha ao liberar applying.lock apos erro no startup EDID: {lock_err}"
+                        );
+                    } else {
+                        boot_lock_active = false;
+                    }
+                }
+            }
         }
     }
 
