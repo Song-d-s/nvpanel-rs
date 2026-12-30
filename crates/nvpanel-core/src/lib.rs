@@ -5,6 +5,7 @@ use zbus::zvariant::Type;
 
 pub mod cvt;
 pub mod dbus_contract;
+pub mod edid_builder;
 pub mod logs;
 pub mod recovery;
 pub mod vf;
@@ -12,6 +13,13 @@ pub mod vf;
 pub use cvt::{
     compute_cvt_timing, max_cvt_refresh_mhz_for_limits, parse_decimal_to_milli, parse_hz_to_mhz,
     CvtTimingPreview,
+};
+pub use edid_builder::{
+    analyze_edid_capabilities, build_edid_with_custom_modes, compute_displayid_timing_params,
+    compute_displayid_timing_params_for_edid, compute_edid_aware_timing_preview,
+    displayid_aspect_ratio_bits, parse_base_edid_range_limits, parse_edid_detailed_timings,
+    BaseEdidRangeLimits, DisplayIdTimingParams, EdidCapabilities, EdidDetailedTiming,
+    MAX_EDID_CUSTOM_MODES_PER_OUTPUT,
 };
 pub use logs::{LogRingBuffer, DEFAULT_LOG_CAPACITY};
 pub use recovery::{
@@ -1006,13 +1014,36 @@ pub fn validate_vibrance(value: i32) -> Result<(), CoreError> {
 pub enum TimingStandard {
     Reduced = 0,
     Full = 1,
+    ReducedV2 = 2,
+    NativeMatched = 3,
 }
 
 impl TimingStandard {
+    /// Argumento de blanking aceito pelo `kscreen-doctor addCustomMode` (`reduced` ou `full`).
     pub fn as_kscreen_str(&self) -> &'static str {
+        match self {
+            Self::Reduced | Self::ReducedV2 | Self::NativeMatched => "reduced",
+            Self::Full => "full",
+        }
+    }
+
+    /// Identificador canonico para persistencia em `edid-modes.conf` e CLI.
+    pub fn as_config_str(&self) -> &'static str {
         match self {
             Self::Reduced => "reduced",
             Self::Full => "full",
+            Self::ReducedV2 => "cvt-rb2",
+            Self::NativeMatched => "native",
+        }
+    }
+
+    pub fn from_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reduced" | "cvt-rb" | "cvt-rb1" | "rb1" => Some(Self::Reduced),
+            "full" | "cvt-full" => Some(Self::Full),
+            "cvt-rb2" | "rb2" | "reduced-v2" | "reduced2" => Some(Self::ReducedV2),
+            "native" | "native-matched" => Some(Self::NativeMatched),
+            _ => None,
         }
     }
 }
@@ -1030,6 +1061,8 @@ impl TryFrom<u8> for TimingStandard {
         match value {
             0 => Ok(Self::Reduced),
             1 => Ok(Self::Full),
+            2 => Ok(Self::ReducedV2),
+            3 => Ok(Self::NativeMatched),
             other => Err(format!("TimingStandard invalido: {other}")),
         }
     }
@@ -1206,6 +1239,20 @@ impl PendingDisplayChange {
             expires_unix_secs: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct DisplayScalingCapabilities {
+    pub output_name: String,
+    pub kms_scaling_mode_supported: bool,
+    pub kms_scaling_modes: Vec<String>,
+    pub native_width: u32,
+    pub native_height: u32,
+    pub max_native_refresh_mhz: u32,
+    pub max_native_hfreq_hz: u32,
+    pub max_native_pclk_khz: u64,
+    pub max_non_native_refresh_mhz: u32,
+    pub native_matched_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
@@ -2727,12 +2774,22 @@ mod tests {
     fn enum_codecs_and_invalid_wire_values() {
         assert_eq!(u8::from(TimingStandard::Reduced), 0);
         assert_eq!(u8::from(TimingStandard::Full), 1);
+        assert_eq!(u8::from(TimingStandard::ReducedV2), 2);
+        assert_eq!(u8::from(TimingStandard::NativeMatched), 3);
         assert_eq!(
             TimingStandard::try_from(0).unwrap(),
             TimingStandard::Reduced
         );
         assert_eq!(TimingStandard::try_from(1).unwrap(), TimingStandard::Full);
-        assert!(TimingStandard::try_from(2).is_err());
+        assert_eq!(
+            TimingStandard::try_from(2).unwrap(),
+            TimingStandard::ReducedV2
+        );
+        assert_eq!(
+            TimingStandard::try_from(3).unwrap(),
+            TimingStandard::NativeMatched
+        );
+        assert!(TimingStandard::try_from(4).is_err());
         assert!(TimingStandard::try_from(255).is_err());
 
         assert_eq!(u8::from(ColorProfileTarget::Sdr), 0);
@@ -2752,8 +2809,11 @@ mod tests {
         for bad_byte in [2u8, 3u8, 255u8] {
             let raw = zbus::wire::to_bytes(ctxt, &bad_byte).unwrap();
             assert!(raw.deserialize::<CoreMode>().is_err());
-            assert!(raw.deserialize::<TimingStandard>().is_err());
             assert!(raw.deserialize::<ColorProfileTarget>().is_err());
+        }
+        for bad_timing in [4u8, 255u8] {
+            let raw = zbus::wire::to_bytes(ctxt, &bad_timing).unwrap();
+            assert!(raw.deserialize::<TimingStandard>().is_err());
         }
         for bad_fan in [3u8, 255u8] {
             let raw = zbus::wire::to_bytes(ctxt, &bad_fan).unwrap();

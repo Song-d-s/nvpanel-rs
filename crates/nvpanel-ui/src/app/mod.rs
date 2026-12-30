@@ -25,10 +25,10 @@ use crate::theme;
 use crate::widgets::ChartCaches;
 use iced::{time, Element, Subscription, Task, Theme};
 use nvpanel_core::{
-    DisplayOutputInfo, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange,
-    SystemDiagnostics, VfPoint,
+    DisplayOutputInfo, DisplayScalingCapabilities, GpuProfile, GpuTelemetry, KdeDiagnostics,
+    LeaseInfo, PendingDisplayChange, SystemDiagnostics, VfPoint,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TOAST_AUTO_DISMISS_TICKS: u8 = 5;
@@ -101,7 +101,9 @@ pub struct NvPanelApp {
     pub vf_curve_error: Option<String>,
     pub vf_active_cap: Option<VfActiveCapSummary>,
     pub selected_output: Option<String>,
+    pub selected_edid_bytes: Option<Vec<u8>>,
     pub selected_edid_limits: Option<EdidLimitsUi>,
+    pub scaling_capabilities: BTreeMap<String, DisplayScalingCapabilities>,
     pub custom_mode_form: CustomModeForm,
     pub selected_color_channel: crate::state::ColorChannelSelection,
     pub three_d_scope: ThreeDScope,
@@ -204,7 +206,9 @@ impl NvPanelApp {
             vf_curve_error: None,
             vf_active_cap: None,
             selected_output: None,
+            selected_edid_bytes: None,
             selected_edid_limits: None,
+            scaling_capabilities: BTreeMap::new(),
             custom_mode_form: CustomModeForm::default(),
             selected_color_channel: crate::state::ColorChannelSelection::All,
             three_d_scope: ThreeDScope::Global,
@@ -529,7 +533,12 @@ mod tests {
 
     #[test]
     fn timing_choice_labels_are_honest() {
-        assert_eq!(TimingChoice::Reduced.to_string(), "CVT-RB (Reduzido)");
+        assert_eq!(
+            TimingChoice::NativeMatched.to_string(),
+            "Native-Matched (EDID)"
+        );
+        assert_eq!(TimingChoice::ReducedV2.to_string(), "CVT-RB v2 (DisplayID)");
+        assert_eq!(TimingChoice::Reduced.to_string(), "CVT-RB v1 (Reduzido)");
         assert_eq!(TimingChoice::Full.to_string(), "CVT Padrao (Full Blanking)");
     }
 
@@ -3578,6 +3587,7 @@ mod tests {
             diagnostics: app.kde_diagnostics.clone().unwrap(),
             outputs: app.outputs.clone(),
             pending_change: PendingDisplayChange::none(),
+            scaling_capabilities: BTreeMap::new(),
         };
         let _ = app.update(Message::KdeSnapshotLoaded(app.kde_epoch, Ok(snap)));
 

@@ -6,7 +6,9 @@ use crate::app::update::zero_vf_curve_offsets;
 use crate::app::{current_unix_ms, NvPanelApp};
 use crate::ipc::{self, DaemonSnapshot, KdeSnapshot};
 use crate::staged::{AppSettingsSnapshot, ChangeDomain, TuningState};
-use crate::state::{read_output_edid_limits, LogRecord, Message, ServiceStatus};
+use crate::state::{
+    parse_edid_range_limits_simple, read_output_edid_bytes, LogRecord, Message, ServiceStatus,
+};
 use iced::Task;
 use nvpanel_core::{
     ColorRangeKind, ColorSpaceKind, FanMode, GpuTelemetry, PendingDisplayChange, VfPoint,
@@ -325,6 +327,7 @@ impl NvPanelApp {
                 self.kde_diagnostics = Some(snap.diagnostics);
                 self.pending_change = snap.pending_change;
                 self.outputs = snap.outputs;
+                self.scaling_capabilities = snap.scaling_capabilities;
 
                 if self.selected_output.is_none()
                     || self
@@ -340,7 +343,11 @@ impl NvPanelApp {
                         .map(|o| o.name.clone());
                 }
                 if let Some(ref out_name) = self.selected_output {
-                    self.selected_edid_limits = read_output_edid_limits(out_name);
+                    self.selected_edid_bytes = read_output_edid_bytes(out_name);
+                    self.selected_edid_limits = self
+                        .selected_edid_bytes
+                        .as_deref()
+                        .and_then(parse_edid_range_limits_simple);
                     if let Some(out) = self.outputs.iter().find(|o| o.name == *out_name) {
                         self.applied.display.selected_mode_id = out.current_mode_id.clone();
                         self.applied.color.vibrance = out.vibrance;

@@ -13,7 +13,7 @@ use nvpanel_core::{FanMode, GpuTelemetry};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 fn log_nvml_read<T: Default>(field: &str, res: Result<T, NvmlError>) -> T {
     match res {
@@ -751,9 +751,23 @@ impl GpuBackend for RealGpuBackend {
         if let Err(err) = self.set_fan_auto() {
             first_err.get_or_insert(err);
         }
+        let mut vf_verified_points: Option<usize> = None;
         if crate::hw::nvapi::VF_WRITE_VALIDATED {
-            if let Err(err) = self.reset_vf_point_offsets() {
-                first_err.get_or_insert(err);
+            if self.nvapi.is_none() {
+                warn!(
+                    "NvAPI indisponivel durante reset_to_stock; offsets da curva V/F nao puderam ser verificados/zerados"
+                );
+            } else {
+                match verify_vf_reset_with_retry(
+                    self,
+                    GpuBackend::reset_vf_point_offsets,
+                    |backend| backend.read_vf_curve(),
+                ) {
+                    Ok(points) => vf_verified_points = points,
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                    }
+                }
             }
         }
         if limits.locked_clocks_supported {
@@ -766,7 +780,64 @@ impl GpuBackend for RealGpuBackend {
 
         match first_err {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => {
+                if let Some(vf_points) = vf_verified_points {
+                    info!(
+                        power_default_mw = limits.power_default_mw,
+                        vf_points, "reset_to_stock verificado (power/core/mem/fan/VF em stock)"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn verify_vf_reset_with_retry<C, FReset, FRead>(
+    ctx: &mut C,
+    mut reset_fn: FReset,
+    mut read_fn: FRead,
+) -> Result<Option<usize>, HwError>
+where
+    FReset: FnMut(&mut C) -> Result<(), HwError>,
+    FRead: FnMut(&mut C) -> Result<VfCurveReading, HwError>,
+{
+    reset_fn(ctx)?;
+    match read_fn(ctx) {
+        Ok(reading) => {
+            let nonzero = reading.points.iter().filter(|p| p.offset_khz != 0).count();
+            if nonzero == 0 {
+                return Ok(Some(reading.points.len()));
+            }
+            warn!(
+                nonzero_vf_points = nonzero,
+                "offsets V/F nao-zero persistiram apos reset_vf_point_offsets; tentando novamente"
+            );
+            reset_fn(ctx)?;
+            match read_fn(ctx) {
+                Ok(retry_reading) => {
+                    let remaining = retry_reading
+                        .points
+                        .iter()
+                        .filter(|p| p.offset_khz != 0)
+                        .count();
+                    if remaining > 0 {
+                        Err(HwError::Nvml(format!(
+                            "reset V/F incompleto: {remaining} ponto(s) ainda com offset != 0"
+                        )))
+                    } else {
+                        Ok(Some(retry_reading.points.len()))
+                    }
+                }
+                Err(err) => {
+                    warn!("nao foi possivel verificar readback V/F apos retry do reset: {err}");
+                    Ok(None)
+                }
+            }
+        }
+        Err(err) => {
+            warn!("nao foi possivel verificar readback V/F apos reset_to_stock: {err}");
+            Ok(None)
         }
     }
 }
@@ -873,5 +944,75 @@ mod tests {
         assert!(!should_restore_temp_limit(Some(83), 83));
         assert!(should_restore_temp_limit(Some(75), 83));
         assert!(should_restore_temp_limit(None, 83));
+    }
+
+    #[test]
+    fn verify_vf_reset_with_retry_covers_clean_retry_success_and_persistent_failure() {
+        let mk_reading = |offset_khz: i32| VfCurveReading {
+            points: vec![nvpanel_core::VfPoint {
+                index: 10,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_800_000,
+                effective_freq_khz: (1_800_000i64 + i64::from(offset_khz)) as u32,
+                offset_khz,
+            }],
+            clock_domain_divisor: 2,
+        };
+
+        // 1) Ja zerado na primeira leitura -> 1 reset, 1 leitura, Ok(Some(1))
+        let mut resets = 0;
+        let out = verify_vf_reset_with_retry(
+            &mut (),
+            |_| {
+                resets += 1;
+                Ok(())
+            },
+            |_| Ok(mk_reading(0)),
+        )
+        .unwrap();
+        assert_eq!(resets, 1);
+        assert_eq!(out, Some(1));
+
+        // 2) Primeiro readback encontra offset != 0; retry zera com sucesso -> 2 resets, Ok(Some(1))
+        let mut resets = 0;
+        let mut reads = 0;
+        let out = verify_vf_reset_with_retry(
+            &mut (),
+            |_| {
+                resets += 1;
+                Ok(())
+            },
+            |_| {
+                reads += 1;
+                Ok(mk_reading(if reads == 1 { 50_000 } else { 0 }))
+            },
+        )
+        .unwrap();
+        assert_eq!(resets, 2);
+        assert_eq!(reads, 2);
+        assert_eq!(out, Some(1));
+
+        // 3) Offset persiste mesmo apos retry -> retorna erro explicito
+        let mut resets = 0;
+        let err = verify_vf_reset_with_retry(
+            &mut (),
+            |_| {
+                resets += 1;
+                Ok(())
+            },
+            |_| Ok(mk_reading(25_000)),
+        )
+        .unwrap_err();
+        assert_eq!(resets, 2);
+        assert!(err.to_string().contains("reset V/F incompleto"));
+
+        // 4) Falha de leitura de readback nao mascarada como "verificado" -> Ok(None)
+        let out = verify_vf_reset_with_retry(
+            &mut (),
+            |_| Ok(()),
+            |_| Err(HwError::Nvml(String::from("readback unavailable"))),
+        )
+        .unwrap();
+        assert_eq!(out, None);
     }
 }

@@ -1,12 +1,12 @@
 //! Parsing e execucao dos subcomandos `nvpanel-cli display ...` via Session D-Bus.
 
 use crate::kde_proxy::connect_kde;
-use crate::proxy::format_dbus_error;
+use crate::proxy::{connect_daemon, format_dbus_error};
 use anyhow::{bail, Context, Result};
 use nvpanel_core::{
     parse_hz_to_mhz, validate_output_name, validate_vibrance, ColorCalibration, ColorProfileTarget,
     ColorRangeKind, ColorSpaceKind, CustomModeRequest, DisplayModeInfo, DisplayOutputInfo,
-    PendingDisplayChange, TimingStandard,
+    DisplayScalingCapabilities, PendingDisplayChange, TimingStandard,
 };
 use std::cmp::Ordering;
 
@@ -26,6 +26,9 @@ pub enum DisplayCommand {
     RemoveMode {
         output_name: String,
         mode_index: u32,
+    },
+    ResetEdid {
+        output_name: String,
     },
     ApplyMode {
         output_name: String,
@@ -91,6 +94,13 @@ pub fn parse_display_args(args: &[String]) -> Result<DisplayCommand> {
                 output_name,
                 mode_index,
             })
+        }
+        Some("reset-edid") => {
+            if args.len() != 2 {
+                bail!("uso: nvpanel-cli display reset-edid <output>");
+            }
+            let output_name = validate_cli_output_name(&args[1])?;
+            Ok(DisplayCommand::ResetEdid { output_name })
         }
         Some("apply-mode") => {
             if args.len() != 3 {
@@ -318,7 +328,7 @@ pub fn resolve_mode_id_from_outputs(
 
     if same_res.is_empty() {
         bail!(
-            "modo {}x{}@{:.3} Hz nao encontrado na saida '{output_name}'. Crie-o antes com `nvpanel-cli display add-mode {output_name} {} {} {} --timing reduced` ou consulte `nvpanel-cli display list`",
+            "modo {}x{}@{:.3} Hz nao encontrado na saida '{output_name}'. Crie-o antes com `nvpanel-cli display add-mode {output_name} {} {} {} --timing native` ou consulte `nvpanel-cli display list`",
             spec.width,
             spec.height,
             f64::from(spec.refresh_mhz) / 1000.0,
@@ -338,7 +348,7 @@ pub fn resolve_mode_id_from_outputs(
 }
 
 fn parse_add_mode(args: &[String]) -> Result<DisplayCommand> {
-    const USAGE: &str = "uso: nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz|refresh_hz> [--timing reduced|full] (ou <output> <W>x<H>@<refresh> [--timing reduced|full])";
+    const USAGE: &str = "uso: nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz|refresh_hz> [--timing native|cvt-rb2|reduced|full] (ou <output> <W>x<H>@<refresh> [--timing native|cvt-rb2|reduced|full])";
 
     if args.len() < 2 {
         bail!("{USAGE}");
@@ -366,7 +376,7 @@ fn parse_add_mode(args: &[String]) -> Result<DisplayCommand> {
             (width, height, refresh_mhz, &args[4..])
         };
 
-    let mut timing = TimingStandard::Reduced;
+    let mut timing = TimingStandard::NativeMatched;
     match rest {
         [] => {}
         [flag, val] if flag == "--timing" => {
@@ -393,11 +403,9 @@ fn parse_add_mode(args: &[String]) -> Result<DisplayCommand> {
 }
 
 fn parse_timing(raw: &str) -> Result<TimingStandard> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "reduced" | "cvt-rb" => Ok(TimingStandard::Reduced),
-        "full" => Ok(TimingStandard::Full),
-        _ => bail!("timing invalido '{raw}': use 'reduced' ou 'full'"),
-    }
+    TimingStandard::from_config_str(raw).ok_or_else(|| {
+        anyhow::anyhow!("timing invalido '{raw}': use 'native', 'cvt-rb2', 'reduced' ou 'full'")
+    })
 }
 
 fn parse_set_icc(args: &[String]) -> Result<DisplayCommand> {
@@ -555,6 +563,29 @@ fn default_color_source_label(target: ColorProfileTarget) -> &'static str {
     }
 }
 
+/// Determina se um erro de `AddEdidCustomMode` no `org.nvpanel.Daemon` permite fallback
+/// seguro para o `nvpanel-kde` (daemon/metodo/debugfs indisponiveis).
+/// Nunca permite fallback em `AccessDenied` ou `AuthFailed`, evitando mascarar negacao
+/// ou indisponibilidade fail-closed do Polkit.
+fn should_fallback_edid_to_kde(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(_) => true,
+        zbus::Error::FDO(fdo_err) => match fdo_err.as_ref() {
+            zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_) => false,
+            zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::UnknownMethod(_) => true,
+            zbus::fdo::Error::Failed(msg) => {
+                msg.contains("DebugfsUnavailable")
+                    || msg.contains("edid_override indisponivel")
+                    || msg.contains("debugfs")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn kde_dbus_err(action: &str, err: zbus::Error) -> anyhow::Error {
     format_dbus_error(
         "org.nvpanel.Kde",
@@ -599,6 +630,52 @@ pub fn format_apply_mode_output(pending: &PendingDisplayChange) -> String {
     .join("\n")
 }
 
+pub fn format_scaling_capabilities_lines(caps: &DisplayScalingCapabilities) -> Vec<String> {
+    let mut lines = Vec::new();
+    if caps.kms_scaling_mode_supported {
+        let modes = if caps.kms_scaling_modes.is_empty() {
+            String::from("(disponivel)")
+        } else {
+            caps.kms_scaling_modes.join(", ")
+        };
+        lines.push(format!("Scaling KMS:      GPU Scaling via KMS ({modes})"));
+    } else {
+        lines.push(String::from(
+            "Scaling KMS:      Display Scaling apenas (propriedade KMS 'scaling mode' ausente no conector)",
+        ));
+    }
+    if caps.native_width > 0 && caps.native_height > 0 {
+        lines.push(format!(
+            "EDID Nativo:      {}x{} @ max {:.3} Hz (H max {:.3} kHz, PClk max {:.2} MHz)",
+            caps.native_width,
+            caps.native_height,
+            f64::from(caps.max_native_refresh_mhz) / 1000.0,
+            f64::from(caps.max_native_hfreq_hz) / 1000.0,
+            caps.max_native_pclk_khz as f64 / 1000.0,
+        ));
+    }
+    if caps.max_non_native_refresh_mhz > 0 {
+        lines.push(format!(
+            "EDID Nao-Nativo:  maior refresh declarado pelo fabricante = {:.3} Hz",
+            f64::from(caps.max_non_native_refresh_mhz) / 1000.0
+        ));
+    }
+    lines.push(format!(
+        "Native-Matched:   {}",
+        if caps.native_matched_available {
+            "disponivel (blanking derivado dos DTDs nativos)"
+        } else {
+            "indisponivel (fallback CVT-RB v2)"
+        }
+    ));
+    if !caps.kms_scaling_mode_supported {
+        lines.push(String::from(
+            "Orientacao:       modos EDID dependem do scaler fisico do monitor (rollback automatico 15s); para GPU Scaling independente do monitor, use `nvpanel-cli gamescope`.",
+        ));
+    }
+    lines
+}
+
 pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
     let (_conn, proxy) = connect_kde().await?;
 
@@ -611,6 +688,8 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                 println!("Nenhuma saida de video reportada.");
                 return Ok(());
             }
+
+            let daemon_conn = connect_daemon().await.ok();
 
             for out in outputs {
                 println!(
@@ -655,6 +734,13 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                 println!("Color Space:      {}", out.color_space.as_str());
                 println!("Color Range:      {}", out.color_range.as_str());
                 println!("Digital Vibrance: {}", out.vibrance);
+                if let Some((_, ref dproxy)) = daemon_conn {
+                    if let Ok(caps) = dproxy.get_display_scaling_capabilities(&out.name).await {
+                        for line in format_scaling_capabilities_lines(&caps) {
+                            println!("{line}");
+                        }
+                    }
+                }
                 let modes = sort_display_modes(&out.modes);
                 println!("Modos ({}):", modes.len());
                 for mode in modes {
@@ -709,6 +795,19 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
                     diag.session_type.as_str()
                 }
             );
+            if let (Ok(outputs), Ok((_, dproxy))) =
+                (proxy.list_outputs().await, connect_daemon().await)
+            {
+                for out in outputs {
+                    if let Ok(caps) = dproxy.get_display_scaling_capabilities(&out.name).await {
+                        println!();
+                        println!("=== Capacidades de Scaling ({}) ===", out.name);
+                        for line in format_scaling_capabilities_lines(&caps) {
+                            println!("{line}");
+                        }
+                    }
+                }
+            }
             Ok(())
         }
         DisplayCommand::Pending => {
@@ -719,17 +818,58 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             Ok(())
         }
         DisplayCommand::AddMode(req) => {
-            proxy.add_custom_mode(&req).await.map_err(|err| {
-                kde_dbus_err("falha ao adicionar modo customizado no nvpanel-kde", err)
-            })?;
+            let mut used_edid_override = false;
+            if let Ok((_dconn, dproxy)) = connect_daemon().await {
+                match dproxy.add_edid_custom_mode(&req).await {
+                    Ok(()) => {
+                        used_edid_override = true;
+                        for _ in 0..8 {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            if let Ok(outputs) = proxy.list_outputs().await {
+                                let found = outputs.iter().any(|o| {
+                                    o.name == req.output_name
+                                        && o.modes.iter().any(|m| {
+                                            m.width == req.width
+                                                && m.height == req.height
+                                                && m.refresh_mhz.abs_diff(req.refresh_mhz) <= 500
+                                        })
+                                });
+                                if found {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !should_fallback_edid_to_kde(&err) {
+                            return Err(format_dbus_error(
+                                "org.nvpanel.Daemon",
+                                "systemctl status nvpanel-daemon.service",
+                                "falha ao adicionar modo customizado via EDID override",
+                                err,
+                            ));
+                        }
+                    }
+                }
+            }
+            if !used_edid_override {
+                proxy.add_custom_mode(&req).await.map_err(|err| {
+                    kde_dbus_err("falha ao adicionar modo customizado no nvpanel-kde", err)
+                })?;
+            }
+            let backend_label = if used_edid_override {
+                "EDID DisplayID (kernel DRM)"
+            } else {
+                "KWin userspace"
+            };
             println!(
-                "Modo customizado adicionado em {}: {}x{}@{:.3} Hz ({} mHz, {}).",
+                "Modo customizado adicionado em {} via {backend_label}: {}x{}@{:.3} Hz ({} mHz, {}).",
                 req.output_name,
                 req.width,
                 req.height,
                 f64::from(req.refresh_mhz) / 1000.0,
                 req.refresh_mhz,
-                req.timing.as_kscreen_str()
+                req.timing.as_config_str()
             );
             Ok(())
         }
@@ -737,13 +877,51 @@ pub async fn execute_display_command(cmd: DisplayCommand) -> Result<()> {
             output_name,
             mode_index,
         } => {
-            proxy
-                .remove_custom_mode(&output_name, mode_index)
+            let mut removed_via_edid = false;
+            if let Ok((_dconn, dproxy)) = connect_daemon().await {
+                if let Ok(modes) = dproxy.list_edid_custom_modes(&output_name).await {
+                    if usize::try_from(mode_index).is_ok_and(|idx| idx < modes.len()) {
+                        dproxy
+                            .remove_edid_custom_mode(&output_name, mode_index)
+                            .await
+                            .map_err(|err| {
+                                format_dbus_error(
+                                    "org.nvpanel.Daemon",
+                                    "systemctl status nvpanel-daemon.service",
+                                    "falha ao remover modo customizado EDID",
+                                    err,
+                                )
+                            })?;
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        removed_via_edid = true;
+                    }
+                }
+            }
+            if !removed_via_edid {
+                proxy
+                    .remove_custom_mode(&output_name, mode_index)
+                    .await
+                    .map_err(|err| {
+                        kde_dbus_err("falha ao remover modo customizado no nvpanel-kde", err)
+                    })?;
+            }
+            println!("Modo customizado #{mode_index} removido da saida {output_name}.");
+            Ok(())
+        }
+        DisplayCommand::ResetEdid { output_name } => {
+            let (_dconn, dproxy) = connect_daemon().await?;
+            dproxy
+                .reset_edid_override(&output_name)
                 .await
                 .map_err(|err| {
-                    kde_dbus_err("falha ao remover modo customizado no nvpanel-kde", err)
+                    format_dbus_error(
+                        "org.nvpanel.Daemon",
+                        "systemctl status nvpanel-daemon.service",
+                        "falha ao restaurar EDID original no nvpanel-daemon",
+                        err,
+                    )
                 })?;
-            println!("Modo customizado #{mode_index} removido da saida {output_name}.");
+            println!("EDID original restaurado na saida {output_name}.");
             Ok(())
         }
         DisplayCommand::ApplyMode {
@@ -925,7 +1103,21 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 refresh_mhz: 75_000,
-                timing: TimingStandard::Reduced,
+                timing: TimingStandard::NativeMatched,
+            })
+        );
+
+        assert_eq!(
+            parse_display_args(&s(&[
+                "add-mode", "DP-1", "1280", "1080", "180000", "--timing", "cvt-rb2"
+            ]))
+            .unwrap(),
+            DisplayCommand::AddMode(CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1280,
+                height: 1080,
+                refresh_mhz: 180_000,
+                timing: TimingStandard::ReducedV2,
             })
         );
 
@@ -1191,7 +1383,7 @@ mod tests {
                 width: 1280,
                 height: 1080,
                 refresh_mhz: 170_000,
-                timing: TimingStandard::Reduced,
+                timing: TimingStandard::NativeMatched,
             })
         );
     }
@@ -1307,5 +1499,32 @@ mod tests {
         let pending_text = format_pending_output(&pending);
         assert!(pending_text.contains("nvpanel-cli display confirm disp-abc-1"));
         assert!(pending_text.contains("nvpanel-cli display revert"));
+    }
+
+    #[test]
+    fn should_fallback_edid_to_kde_never_masks_polkit_access_denied() {
+        let polkit_denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from("autorizacao Polkit negada"),
+        )));
+        let polkit_unavailable = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from(
+                "falha ao consultar autoridade Polkit (fail-closed): ServiceUnknown org.freedesktop.PolicyKit1",
+            ),
+        )));
+        let auth_failed = zbus::Error::FDO(Box::new(zbus::fdo::Error::AuthFailed(String::from(
+            "auth failed",
+        ))));
+        assert!(!should_fallback_edid_to_kde(&polkit_denied));
+        assert!(!should_fallback_edid_to_kde(&polkit_unavailable));
+        assert!(!should_fallback_edid_to_kde(&auth_failed));
+
+        let service_unknown = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+            String::from("org.nvpanel.Daemon"),
+        )));
+        let debugfs_unavail = zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed(String::from(
+            "debugfs edid_override indisponivel",
+        ))));
+        assert!(should_fallback_edid_to_kde(&service_unknown));
+        assert!(should_fallback_edid_to_kde(&debugfs_unavail));
     }
 }

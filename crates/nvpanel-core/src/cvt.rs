@@ -12,12 +12,22 @@ use zbus::zvariant::Type;
 
 const CVT_CELL_GRAN: u32 = 8;
 const CVT_CLOCK_STEP_KHZ: u64 = 250;
+const CVT_RB2_CLOCK_STEP_KHZ: u64 = 1;
 
 // Constantes CVT-RB v1 (`TimingStandard::Reduced`).
 const RB_MIN_V_BLANK_US: f64 = 460.0;
 const RB_H_BLANK: u32 = 160;
 const RB_V_FPORCH: u32 = 3;
 const RB_MIN_V_BPORCH: u32 = 6;
+
+// Constantes CVT-RB v2 (VESA CVT 1.2, `TimingStandard::ReducedV2`).
+pub(crate) const RB2_H_BLANK: u32 = 80;
+pub(crate) const RB2_H_FPORCH: u32 = 8;
+pub(crate) const RB2_H_SYNC: u32 = 32;
+pub(crate) const RB2_V_SYNC: u32 = 8;
+pub(crate) const RB2_V_BPORCH: u32 = 6;
+const RB2_MIN_V_FPORCH: u32 = 1;
+const RB2_MIN_V_BLANK_US: f64 = 460.0;
 
 // Constantes CVT 1.2 padrao (`TimingStandard::Full`).
 const FULL_MIN_VSYNC_BP_US: f64 = 550.0;
@@ -116,7 +126,7 @@ pub fn parse_hz_to_mhz(input: &str) -> Result<u32, String> {
     parse_decimal_to_milli(input, "taxa de atualizacao")
 }
 
-fn aspect_vsync_lines(width: u32, height: u32) -> u32 {
+pub(crate) fn aspect_vsync_lines(width: u32, height: u32) -> u32 {
     let h_pixels_rnd = (width / CVT_CELL_GRAN) * CVT_CELL_GRAN;
     if height == (h_pixels_rnd * 3) / 4 {
         4
@@ -199,6 +209,45 @@ pub fn compute_cvt_timing(
             let steps =
                 checked_floor_u64(ideal_pclk_khz / CVT_CLOCK_STEP_KHZ as f64, "pclk_steps")?.max(1);
             let pixel_clock_khz = steps.checked_mul(CVT_CLOCK_STEP_KHZ).ok_or_else(|| {
+                CoreError::InvalidCvtTiming(String::from("overflow em pixel_clock_khz"))
+            })?;
+
+            (h_blank, v_blank, h_total, v_total, pixel_clock_khz)
+        }
+        TimingStandard::ReducedV2 | TimingStandard::NativeMatched => {
+            // VESA CVT 1.2 Reduced Blanking v2: Hblank=80, Vsync=8, Vbp=6, Vfp>=1,
+            // passo de pixel clock de 1 kHz (DisplayID 1.2 quantiza para 10 kHz).
+            // Para `NativeMatched` sem EDID disponivel, utiliza CVT-RB v2 como fallback seguro.
+            let h_period_est =
+                ((1_000_000.0 / refresh_hz) - RB2_MIN_V_BLANK_US) / f64::from(height);
+            if !h_period_est.is_finite() || h_period_est <= 0.0 {
+                return Err(CoreError::InvalidCvtTiming(String::from(
+                    "periodo horizontal CVT-RB v2 invalido",
+                )));
+            }
+
+            let vbi_lines = checked_floor_u32(RB2_MIN_V_BLANK_US / h_period_est, "vbi_lines")?
+                .saturating_add(1);
+            let min_rb2_vbi = RB2_V_SYNC
+                .saturating_add(RB2_V_BPORCH)
+                .saturating_add(RB2_MIN_V_FPORCH);
+            let v_blank = vbi_lines.max(min_rb2_vbi);
+            let v_total = height
+                .checked_add(v_blank)
+                .ok_or_else(|| CoreError::InvalidCvtTiming(String::from("overflow em v_total")))?;
+
+            let h_blank = RB2_H_BLANK;
+            let h_total = width
+                .checked_add(h_blank)
+                .ok_or_else(|| CoreError::InvalidCvtTiming(String::from("overflow em h_total")))?;
+
+            let ideal_pclk_khz = refresh_hz * f64::from(v_total) * f64::from(h_total) / 1000.0;
+            let steps = checked_floor_u64(
+                (ideal_pclk_khz + 0.5) / CVT_RB2_CLOCK_STEP_KHZ as f64,
+                "pclk_steps",
+            )?
+            .max(1);
+            let pixel_clock_khz = steps.checked_mul(CVT_RB2_CLOCK_STEP_KHZ).ok_or_else(|| {
                 CoreError::InvalidCvtTiming(String::from("overflow em pixel_clock_khz"))
             })?;
 

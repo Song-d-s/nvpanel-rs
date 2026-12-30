@@ -295,21 +295,7 @@ impl NvApi {
 
         let snapshot = self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
         let mut next = snapshot.clone();
-
-        for (&idx_u8, &nominal_khz) in point_offsets_khz {
-            let idx = usize::from(idx_u8);
-            if idx >= NVAPI_VF_POINTS_COUNT || !is_mask_bit_set(&info.vf_points_mask, idx) {
-                continue;
-            }
-            if info.vf_points[idx].type_ != CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG {
-                continue;
-            }
-            let scaled = scale_vf_offset_for_write(nominal_khz, divisor);
-            next.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
-            next.vf_points[idx].data.prog = ClockClientClkVfPointControlProgV1 {
-                freq_offset_khz: scaled,
-            };
-        }
+        apply_vf_offsets_to_control(&info, &mut next, point_offsets_khz, divisor);
 
         if let Err(err) = self.clock_client_clk_vf_points_set_control(handle, next.as_mut()) {
             let mut rollback = snapshot;
@@ -326,7 +312,8 @@ impl NvApi {
         Ok(())
     }
 
-    /// Zera todos os offsets por ponto V/F programaveis da GPU.
+    /// Zera todos os offsets por ponto V/F programaveis baseados em tensao (`GPCCLK`) da GPU,
+    /// preservando pontos nao baseados em tensao (`b_voltage_based == 0`, como MCLK P2/P0).
     pub fn reset_vf_point_offsets(&self, gpu_index: usize) -> Result<(), NvApiError> {
         let handle = *self
             .gpu_handles
@@ -338,15 +325,7 @@ impl NvApi {
         let info = self.clock_client_clk_vf_points_get_info(handle)?;
         let snapshot = self.clock_client_clk_vf_points_get_control(handle, info.vf_points_mask)?;
         let mut control = snapshot.clone();
-        for idx in 0..NVAPI_VF_POINTS_COUNT {
-            if is_mask_bit_set(&info.vf_points_mask, idx)
-                && info.vf_points[idx].type_ == CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG
-            {
-                control.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
-                control.vf_points[idx].data.prog =
-                    ClockClientClkVfPointControlProgV1 { freq_offset_khz: 0 };
-            }
-        }
+        zero_voltage_based_vf_offsets_in_control(&info, &mut control);
         if let Err(err) = self.clock_client_clk_vf_points_set_control(handle, control.as_mut()) {
             let mut rollback = snapshot;
             if let Err(rollback_err) =
@@ -496,6 +475,53 @@ fn is_mask_bit_set(mask: &[u32; 8], idx: usize) -> bool {
     let word = idx / 32;
     let bit = idx % 32;
     mask.get(word).is_some_and(|w| (w & (1u32 << bit)) != 0)
+}
+
+fn is_programmable_voltage_vf_point(info: &ClockClientClkVfPointsInfoV1, idx: usize) -> bool {
+    idx < NVAPI_VF_POINTS_COUNT
+        && is_mask_bit_set(&info.vf_points_mask, idx)
+        && info.vf_points[idx].b_voltage_based == 1
+        && info.vf_points[idx].type_ == CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG
+}
+
+/// Aplica offsets nominais (`GPCCLK`) apenas nos pontos V/F programaveis baseados em
+/// tensao (`b_voltage_based == 1`), preservando pontos de outros dominios (ex.: MCLK P2/P0).
+fn apply_vf_offsets_to_control(
+    info: &ClockClientClkVfPointsInfoV1,
+    control: &mut ClockClientClkVfPointsControlV1,
+    point_offsets_khz: &std::collections::BTreeMap<u8, i32>,
+    divisor: u32,
+) {
+    for (&idx_u8, &nominal_khz) in point_offsets_khz {
+        let idx = usize::from(idx_u8);
+        if !is_programmable_voltage_vf_point(info, idx) {
+            continue;
+        }
+        let scaled = scale_vf_offset_for_write(nominal_khz, divisor);
+        control.vf_points[idx].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        control.vf_points[idx].data.prog = ClockClientClkVfPointControlProgV1 {
+            freq_offset_khz: scaled,
+        };
+    }
+}
+
+/// Zera apenas pontos V/F programaveis baseados em tensao (`b_voltage_based == 1`),
+/// impedindo que o reset da curva de core zere offsets de memoria (`idx=82/83` em Pascal).
+fn zero_voltage_based_vf_offsets_in_control(
+    info: &ClockClientClkVfPointsInfoV1,
+    control: &mut ClockClientClkVfPointsControlV1,
+) {
+    for (idx, point) in control
+        .vf_points
+        .iter_mut()
+        .enumerate()
+        .take(NVAPI_VF_POINTS_COUNT)
+    {
+        if is_programmable_voltage_vf_point(info, idx) {
+            point.type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+            point.data.prog = ClockClientClkVfPointControlProgV1 { freq_offset_khz: 0 };
+        }
+    }
 }
 
 /// Detecta o divisor de dominio da curva V/F (`2` para `GPC2CLK`, `1` para `GPCCLK`).
@@ -798,6 +824,57 @@ mod tests {
         assert_eq!(scale_vf_offset_for_write(13_000, 0), 13_000);
         assert_eq!(scale_vf_offset_for_write(i32::MAX, 2), i32::MAX);
         assert_eq!(scale_vf_offset_for_write(i32::MIN, 2), i32::MIN);
+    }
+
+    #[test]
+    fn vf_control_write_and_reset_preserve_non_voltage_based_mclk_points() {
+        let mut info = ClockClientClkVfPointsInfoV1::new_boxed();
+        // idx 45 (core GPCCLK, voltage-based) + idx 82/83 (MCLK P2/P0, b_voltage_based == 0)
+        info.vf_points_mask[45 / 32] |= 1 << (45 % 32);
+        info.vf_points_mask[82 / 32] |= (1 << (82 % 32)) | (1 << (83 % 32));
+
+        info.vf_points[45].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        info.vf_points[45].b_voltage_based = 1;
+        info.vf_points[82].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        info.vf_points[82].b_voltage_based = 0;
+        info.vf_points[83].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        info.vf_points[83].b_voltage_based = 0;
+
+        let mut control = ClockClientClkVfPointsControlV1::new_boxed(info.vf_points_mask);
+        control.vf_points[45].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        control.vf_points[45].data.prog = ClockClientClkVfPointControlProgV1 {
+            freq_offset_khz: 300_000,
+        };
+        control.vf_points[82].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        control.vf_points[82].data.prog = ClockClientClkVfPointControlProgV1 {
+            freq_offset_khz: 200_000,
+        };
+        control.vf_points[83].type_ = CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG;
+        control.vf_points[83].data.prog = ClockClientClkVfPointControlProgV1 {
+            freq_offset_khz: 200_000,
+        };
+
+        // Reset de V/F deve zerar apenas idx 45 e preservar idx 82/83 (MCLK P2/P0).
+        zero_voltage_based_vf_offsets_in_control(&info, &mut control);
+        // SAFETY: Todos os indices consultados tem `type_ == PROG`.
+        unsafe {
+            assert_eq!(control.vf_points[45].data.prog.freq_offset_khz, 0);
+            assert_eq!(control.vf_points[82].data.prog.freq_offset_khz, 200_000);
+            assert_eq!(control.vf_points[83].data.prog.freq_offset_khz, 200_000);
+        }
+
+        // Apply de V/F tambem deve ignorar indices nao baseados em tensao (82/83).
+        let mut offsets = std::collections::BTreeMap::new();
+        offsets.insert(45, 100_000);
+        offsets.insert(82, -50_000);
+        offsets.insert(83, -50_000);
+        apply_vf_offsets_to_control(&info, &mut control, &offsets, 2);
+        // SAFETY: Todos os indices consultados tem `type_ == PROG`.
+        unsafe {
+            assert_eq!(control.vf_points[45].data.prog.freq_offset_khz, 200_000);
+            assert_eq!(control.vf_points[82].data.prog.freq_offset_khz, 200_000);
+            assert_eq!(control.vf_points[83].data.prog.freq_offset_khz, 200_000);
+        }
     }
 
     #[test]

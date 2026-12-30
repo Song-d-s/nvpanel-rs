@@ -1,7 +1,10 @@
 //! Proxy D-Bus para consumir `org.nvpanel.Daemon` sem privilegios de root.
 
 use anyhow::{Context, Result};
-use nvpanel_core::{GpuProfile, GpuTelemetry, LeaseInfo, SystemDiagnostics, VfPoint};
+use nvpanel_core::{
+    CustomModeRequest, DisplayScalingCapabilities, GpuProfile, GpuTelemetry, LeaseInfo,
+    SystemDiagnostics, VfPoint,
+};
 use std::collections::BTreeMap;
 use zbus::Connection;
 
@@ -20,6 +23,11 @@ pub trait Daemon {
     fn get_boot_profile(&self) -> zbus::Result<GpuProfile>;
     fn list_leases(&self) -> zbus::Result<Vec<LeaseInfo>>;
     fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
+    fn list_edid_custom_modes(&self, output_name: &str) -> zbus::Result<Vec<CustomModeRequest>>;
+    fn get_display_scaling_capabilities(
+        &self,
+        output_name: &str,
+    ) -> zbus::Result<DisplayScalingCapabilities>;
 
     // Metodos mutaveis (protegidos por Polkit no daemon)
     #[zbus(allow_interactive_auth)]
@@ -48,6 +56,15 @@ pub trait Daemon {
 
     #[zbus(allow_interactive_auth)]
     fn release_lease(&self, lease_id: &str) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn add_edid_custom_mode(&self, req: &CustomModeRequest) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn remove_edid_custom_mode(&self, output_name: &str, mode_index: u32) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn reset_edid_override(&self, output_name: &str) -> zbus::Result<()>;
 }
 
 /// Conecta no System D-Bus e retorna a conexao (que deve permanecer viva durante

@@ -15,7 +15,7 @@ pub struct EdidLimitsUi {
     pub max_pclk_mhz: u32,
 }
 
-pub fn read_output_edid_limits(output_name: &str) -> Option<EdidLimitsUi> {
+pub fn read_output_edid_bytes(output_name: &str) -> Option<Vec<u8>> {
     let drm_dir = Path::new("/sys/class/drm");
     let entries = match std::fs::read_dir(drm_dir) {
         Ok(entries) => entries,
@@ -39,27 +39,25 @@ pub fn read_output_edid_limits(output_name: &str) -> Option<EdidLimitsUi> {
             continue;
         }
         let edid_path = entry.path().join("edid");
-        let edid_bytes = match std::fs::read(&edid_path) {
-            Ok(bytes) => bytes,
+        match std::fs::read(&edid_path) {
+            Ok(bytes) if bytes.len() >= 128 => return Some(bytes),
+            Ok(bytes) => {
+                debug!(
+                    output = output_name,
+                    path = %edid_path.display(),
+                    bytes = bytes.len(),
+                    "arquivo EDID vazio ou incompleto; verificando outros cards DRM"
+                );
+            }
             Err(err) => {
                 warn!(
                     error = %err,
                     output = output_name,
                     path = %edid_path.display(),
-                    "falha ao ler arquivo EDID da saida"
+                    "falha ao ler arquivo EDID da saida; verificando outros cards DRM"
                 );
-                return None;
             }
-        };
-        let parsed = parse_edid_range_limits_simple(&edid_bytes);
-        if parsed.is_none() {
-            debug!(
-                output = output_name,
-                bytes = edid_bytes.len(),
-                "EDID sem descritor 0xFD de limites de faixa"
-            );
         }
-        return parsed;
     }
 
     debug!(
@@ -67,6 +65,19 @@ pub fn read_output_edid_limits(output_name: &str) -> Option<EdidLimitsUi> {
         "nenhum conector /sys/class/drm encontrado para a saida"
     );
     None
+}
+
+pub fn read_output_edid_limits(output_name: &str) -> Option<EdidLimitsUi> {
+    let edid_bytes = read_output_edid_bytes(output_name)?;
+    let parsed = parse_edid_range_limits_simple(&edid_bytes);
+    if parsed.is_none() {
+        debug!(
+            output = output_name,
+            bytes = edid_bytes.len(),
+            "EDID sem descritor 0xFD de limites de faixa"
+        );
+    }
+    parsed
 }
 
 pub fn parse_edid_range_limits_simple(edid: &[u8]) -> Option<EdidLimitsUi> {
@@ -113,8 +124,8 @@ pub fn evaluate_custom_mode_edid(
 
     let min_v_exceeded = limits.min_v_hz > 0 && req.refresh_mhz < min_v_mhz;
     let max_v_exceeded = limits.max_v_hz > 0 && req.refresh_mhz > max_v_mhz;
-    // Alguns monitores (ex.: Philips 24M2N3200L 200-200 kHz, AOC 24G30 223-223 kHz)
-    // reportam minH == maxH no descritor 0xFD; so valida limite inferior H quando min_h < max_h.
+    // Alguns monitores reportam faixa degenerada (minH == maxH) no descritor 0xFD;
+    // so valida limite inferior H quando min_h < max_h.
     let min_h_exceeded = limits.min_h_khz > 0
         && limits.min_h_khz < limits.max_h_khz
         && preview.horizontal_freq_hz < min_h_hz;

@@ -11,7 +11,9 @@ use nvpanel_core::{
     validate_output_name, ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind,
     CustomModeRequest, DisplayOutputInfo, KdeDiagnostics, LogRingBuffer, PendingDisplayChange,
 };
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 use zbus::fdo;
@@ -80,6 +82,17 @@ impl KdeState {
             .list_outputs()
             .await
             .map_err(kscreen_err_to_fdo)?;
+
+        // Enriquecimento leve de modos customizados injetados via EDID override do daemon.
+        if let Ok(edid_modes) = self
+            .runtime
+            .spawn_blocking(|| {
+                read_persisted_edid_custom_modes(Path::new("/etc/nvpanel/edid-modes.conf"))
+            })
+            .await
+        {
+            mark_edid_custom_modes(&mut outputs, &edid_modes);
+        }
 
         if self.color.is_available() {
             let color = Arc::clone(&self.color);
@@ -238,11 +251,39 @@ impl KdeState {
             .await
             .map_err(kscreen_err_to_fdo)?;
 
-        if let Err(err) = self.bridge.verify_current_mode(output_name, mode_id).await {
-            let msg = format!("ApplyMode falhou verificacao: {err}");
-            warn!("{msg}");
-            self.logs.push("Aviso", msg);
-            return Err(kscreen_err_to_fdo(err));
+        if let Err(first_err) = self.bridge.verify_current_mode(output_name, mode_id).await {
+            // No driver NVIDIA 580xx + KWin 6 Wayland, o primeiro modeset logo apos um uevent
+            // DRM pode falhar transitoriamente com GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT.
+            // Reexecuta uma unica vez apos 400ms (via handle Tokio) antes de reportar erro.
+            if matches!(first_err, KScreenError::ModeVerificationFailed(_)) {
+                let _ = self
+                    .runtime
+                    .spawn_blocking(|| std::thread::sleep(Duration::from_millis(400)))
+                    .await;
+                if self.bridge.apply_mode(output_name, mode_id).await.is_ok()
+                    && self
+                        .bridge
+                        .verify_current_mode(output_name, mode_id)
+                        .await
+                        .is_ok()
+                {
+                    info!(
+                        output = output_name,
+                        mode_id = mode_id,
+                        "ApplyMode confirmado na segunda tentativa apos erro transitorio do KWin"
+                    );
+                } else {
+                    let msg = format!("ApplyMode falhou verificacao: {first_err}");
+                    warn!("{msg}");
+                    self.logs.push("Aviso", msg);
+                    return Err(kscreen_err_to_fdo(first_err));
+                }
+            } else {
+                let msg = format!("ApplyMode falhou verificacao: {first_err}");
+                warn!("{msg}");
+                self.logs.push("Aviso", msg);
+                return Err(kscreen_err_to_fdo(first_err));
+            }
         }
 
         let summary = format!("saida {output_name}: modo {previous_mode_id} -> {mode_id}");
@@ -606,6 +647,56 @@ impl KdeService {
 
     async fn get_recent_logs(&self) -> fdo::Result<Vec<(u64, String, String)>> {
         Ok(self.state.get_recent_logs())
+    }
+}
+
+fn read_persisted_edid_custom_modes(path: &Path) -> Vec<(String, u32, u32, u32)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(name), Some(w), Some(h), Some(mhz)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(width), Ok(height), Ok(refresh_mhz)) =
+            (w.parse::<u32>(), h.parse::<u32>(), mhz.parse::<u32>())
+        {
+            out.push((name.to_owned(), width, height, refresh_mhz));
+        }
+    }
+    out
+}
+
+fn mark_edid_custom_modes(
+    outputs: &mut [DisplayOutputInfo],
+    edid_modes: &[(String, u32, u32, u32)],
+) {
+    if edid_modes.is_empty() {
+        return;
+    }
+    for output in outputs {
+        for mode in &mut output.modes {
+            if mode.is_custom {
+                continue;
+            }
+            let matched = edid_modes.iter().any(|(out_name, w, h, mhz)| {
+                out_name == &output.name
+                    && *w == mode.width
+                    && *h == mode.height
+                    && mode.refresh_mhz.abs_diff(*mhz) <= 500
+            });
+            if matched {
+                mode.is_custom = true;
+            }
+        }
     }
 }
 

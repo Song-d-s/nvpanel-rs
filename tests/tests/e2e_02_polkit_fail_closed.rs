@@ -6,7 +6,10 @@ use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_INTERFACE, DAEMON_OBJECT_PATH};
 use nvpanel_core::dbus_contract::{
     daemon_method_contracts, diff_contracts_against_introspection, parse_introspection_methods,
 };
-use nvpanel_core::{CoreMode, CoreTuning, FanCurveConfig, FanMode, FanTarget, GpuProfile};
+use nvpanel_core::{
+    CoreMode, CoreTuning, CustomModeRequest, FanCurveConfig, FanMode, FanTarget, GpuProfile,
+    TimingStandard,
+};
 use nvpanel_e2e::{
     connect_bus, introspect_xml, read_backend_state, spawn_test_daemon, start_fake_polkit,
     wait_for_daemon_ready, write_backend_config, BackendFaultConfig, DaemonE2eProxy,
@@ -90,7 +93,7 @@ async fn polkit_denies_all_nine_mutable_methods_with_zero_mutation() {
     assert!(diffs.is_empty(), "divergencia no contrato D-Bus: {diffs:?}");
 
     let expected_mutable: Vec<_> = expected.iter().filter(|m| m.is_mutable).collect();
-    assert_eq!(expected_mutable.len(), 9);
+    assert_eq!(expected_mutable.len(), 12);
 
     // Prepara um perfil salvo e um lease ativo enquanto Polkit permite.
     let seed = sample_profile("seed-profile", 115_000, 30);
@@ -135,12 +138,29 @@ async fn polkit_denies_all_nine_mutable_methods_with_zero_mutation() {
         "ReleaseLease",
         proxy.release_lease(&seed_lease.lease_id).await,
     );
+    assert_access_denied(
+        "AddEdidCustomMode",
+        proxy
+            .add_edid_custom_mode(&CustomModeRequest {
+                output_name: String::from("DP-1"),
+                width: 1280,
+                height: 1080,
+                refresh_mhz: 180_000,
+                timing: TimingStandard::Reduced,
+            })
+            .await,
+    );
+    assert_access_denied(
+        "RemoveEdidCustomMode",
+        proxy.remove_edid_custom_mode("DP-1", 0).await,
+    );
+    assert_access_denied("ResetEdidOverride", proxy.reset_edid_override("DP-1").await);
 
     let calls = polkit.calls();
     assert_eq!(
         calls.len(),
-        9,
-        "esperava exatamente 9 consultas Polkit (uma por metodo mutavel), obteve {calls:?}"
+        12,
+        "esperava exatamente 12 consultas Polkit (uma por metodo mutavel), obteve {calls:?}"
     );
     assert!(calls.iter().all(|c| !c.allowed));
     for m in expected_mutable {

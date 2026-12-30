@@ -261,15 +261,24 @@ impl ColorChannelSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimingChoice {
     #[default]
+    NativeMatched,
+    ReducedV2,
     Reduced,
     Full,
 }
 
 impl TimingChoice {
-    pub const ALL: [TimingChoice; 2] = [TimingChoice::Reduced, TimingChoice::Full];
+    pub const ALL: [TimingChoice; 4] = [
+        TimingChoice::NativeMatched,
+        TimingChoice::ReducedV2,
+        TimingChoice::Reduced,
+        TimingChoice::Full,
+    ];
 
     pub const fn to_core(self) -> TimingStandard {
         match self {
+            TimingChoice::NativeMatched => TimingStandard::NativeMatched,
+            TimingChoice::ReducedV2 => TimingStandard::ReducedV2,
             TimingChoice::Reduced => TimingStandard::Reduced,
             TimingChoice::Full => TimingStandard::Full,
         }
@@ -279,7 +288,9 @@ impl TimingChoice {
 impl fmt::Display for TimingChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TimingChoice::Reduced => f.write_str("CVT-RB (Reduzido)"),
+            TimingChoice::NativeMatched => f.write_str("Native-Matched (EDID)"),
+            TimingChoice::ReducedV2 => f.write_str("CVT-RB v2 (DisplayID)"),
+            TimingChoice::Reduced => f.write_str("CVT-RB v1 (Reduzido)"),
             TimingChoice::Full => f.write_str("CVT Padrao (Full Blanking)"),
         }
     }
@@ -301,7 +312,7 @@ impl Default for CustomModeForm {
             width: String::from("1920"),
             height: String::from("1080"),
             refresh_hz: String::from("144"),
-            timing: TimingChoice::Reduced,
+            timing: TimingChoice::NativeMatched,
         }
     }
 }

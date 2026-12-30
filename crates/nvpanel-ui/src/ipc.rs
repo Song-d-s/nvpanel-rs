@@ -4,8 +4,8 @@
 
 use nvpanel_core::{
     ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
-    DisplayOutputInfo, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange,
-    SystemDiagnostics, VfPoint,
+    DisplayOutputInfo, DisplayScalingCapabilities, GpuProfile, GpuTelemetry, KdeDiagnostics,
+    LeaseInfo, PendingDisplayChange, SystemDiagnostics, VfPoint,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -368,31 +368,65 @@ impl IpcClient {
         .await
     }
 
+    pub async fn get_display_scaling_capabilities(
+        &self,
+        output_name: String,
+    ) -> Result<DisplayScalingCapabilities, String> {
+        self.run_daemon_call(READ_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_daemon().await?;
+            proxy
+                .get_display_scaling_capabilities(&output_name)
+                .await
+                .map_err(|err| {
+                    daemon_err(
+                        &format!("falha ao consultar capacidades de scaling de '{output_name}'"),
+                        err,
+                    )
+                })
+        })
+        .await
+    }
+
     // --- Agente KDE (`org.nvpanel.Kde`) ---
 
     pub async fn fetch_kde_snapshot(&self) -> Result<KdeSnapshot, String> {
-        self.run_kde_call(READ_TIMEOUT, async {
-            let (_conn, proxy) = self.connect_kde().await?;
-            let diagnostics = proxy
-                .get_diagnostics()
-                .await
-                .map_err(|err| kde_err("org.nvpanel.Kde offline ou indisponivel", err))?;
-            let outputs = proxy
-                .list_outputs()
-                .await
-                .map_err(|err| kde_err("falha em ListOutputs do agente KDE", err))?;
-            let pending_change = proxy
-                .get_pending_change()
-                .await
-                .map_err(|err| kde_err("falha em GetPendingChange do agente KDE", err))?;
-
-            Ok(KdeSnapshot {
-                diagnostics,
-                outputs,
-                pending_change,
+        let (diagnostics, outputs, pending_change) = self
+            .run_kde_call(READ_TIMEOUT, async {
+                let (_conn, proxy) = self.connect_kde().await?;
+                let diagnostics = proxy
+                    .get_diagnostics()
+                    .await
+                    .map_err(|err| kde_err("org.nvpanel.Kde offline ou indisponivel", err))?;
+                let outputs = proxy
+                    .list_outputs()
+                    .await
+                    .map_err(|err| kde_err("falha em ListOutputs do agente KDE", err))?;
+                let pending_change = proxy
+                    .get_pending_change()
+                    .await
+                    .map_err(|err| kde_err("falha em GetPendingChange do agente KDE", err))?;
+                Ok((diagnostics, outputs, pending_change))
             })
+            .await?;
+
+        let mut scaling_capabilities = BTreeMap::new();
+        for out in &outputs {
+            if out.connected {
+                if let Ok(caps) = self
+                    .get_display_scaling_capabilities(out.name.clone())
+                    .await
+                {
+                    scaling_capabilities.insert(out.name.clone(), caps);
+                }
+            }
+        }
+
+        Ok(KdeSnapshot {
+            diagnostics,
+            outputs,
+            pending_change,
+            scaling_capabilities,
         })
-        .await
     }
 
     pub async fn fetch_pending_change(&self) -> Result<PendingDisplayChange, String> {
@@ -449,14 +483,45 @@ impl IpcClient {
     }
 
     pub async fn add_custom_mode(&self, req: CustomModeRequest) -> Result<(), String> {
-        self.run_kde_call(WRITE_TIMEOUT, async {
-            let (_conn, proxy) = self.connect_kde().await?;
-            proxy
-                .add_custom_mode(&req)
+        enum EdidAddOutcome {
+            Applied,
+            FallbackToKde,
+        }
+
+        let edid_res = self
+            .run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
+                let (_conn, proxy) = match self.connect_daemon().await {
+                    Ok(pair) => pair,
+                    Err(_) => return Ok(EdidAddOutcome::FallbackToKde),
+                };
+                match proxy.add_edid_custom_mode(&req).await {
+                    Ok(()) => Ok(EdidAddOutcome::Applied),
+                    Err(err) if should_fallback_edid_to_kde(&err) => {
+                        Ok(EdidAddOutcome::FallbackToKde)
+                    }
+                    Err(err) => Err(daemon_err("falha ao injetar modo EDID customizado", err)),
+                }
+            })
+            .await;
+
+        match edid_res {
+            Ok(EdidAddOutcome::Applied) => {
+                // Aguarda brevemente o KWin processar o uevent DRM change antes do refresh.
+                tokio::time::sleep(Duration::from_millis(850)).await;
+                Ok(())
+            }
+            Ok(EdidAddOutcome::FallbackToKde) => {
+                self.run_kde_call(WRITE_TIMEOUT, async {
+                    let (_conn, proxy) = self.connect_kde().await?;
+                    proxy
+                        .add_custom_mode(&req)
+                        .await
+                        .map_err(|kde_e| kde_err("falha ao adicionar modo customizado", kde_e))
+                })
                 .await
-                .map_err(|err| kde_err("falha ao adicionar modo customizado", err))
-        })
-        .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn remove_custom_mode(
@@ -464,6 +529,40 @@ impl IpcClient {
         output_name: String,
         mode_index: u32,
     ) -> Result<(), String> {
+        let removed_edid = match self
+            .run_daemon_call(READ_TIMEOUT, async {
+                let (_conn, proxy) = self.connect_daemon().await?;
+                proxy
+                    .list_edid_custom_modes(&output_name)
+                    .await
+                    .map_err(|err| daemon_err("falha ao listar modos EDID customizados", err))
+            })
+            .await
+        {
+            Ok(modes) if usize::try_from(mode_index).is_ok_and(|idx| idx < modes.len()) => {
+                self.run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
+                    let (_conn, proxy) = self.connect_daemon().await?;
+                    proxy
+                        .remove_edid_custom_mode(&output_name, mode_index)
+                        .await
+                        .map_err(|err| {
+                            daemon_err(
+                                &format!("falha ao remover modo EDID customizado #{mode_index}"),
+                                err,
+                            )
+                        })
+                })
+                .await?;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                true
+            }
+            _ => false,
+        };
+
+        if removed_edid {
+            return Ok(());
+        }
+
         self.run_kde_call(WRITE_TIMEOUT, async {
             let (_conn, proxy) = self.connect_kde().await?;
             proxy
@@ -606,6 +705,29 @@ impl IpcCallError {
     }
 }
 
+/// Determina se um erro de `AddEdidCustomMode` no `org.nvpanel.Daemon` permite fallback
+/// seguro para o `nvpanel-kde` (daemon/metodo/debugfs indisponiveis).
+/// Nunca permite fallback em `AccessDenied` ou `AuthFailed`, evitando mascarar negacao
+/// ou indisponibilidade fail-closed do Polkit.
+pub(crate) fn should_fallback_edid_to_kde(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(_) => true,
+        zbus::Error::FDO(fdo_err) => match fdo_err.as_ref() {
+            zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_) => false,
+            zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::UnknownMethod(_) => true,
+            zbus::fdo::Error::Failed(msg) => {
+                msg.contains("DebugfsUnavailable")
+                    || msg.contains("edid_override indisponivel")
+                    || msg.contains("debugfs")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub(crate) fn classify_zbus_error(
     service_label: &str,
     unit_hint: &str,
@@ -613,6 +735,24 @@ pub(crate) fn classify_zbus_error(
     err: zbus::Error,
 ) -> (String, bool) {
     let raw = err.to_string();
+
+    // Prioriza erros tipados de autorizacao (`AccessDenied`/`AuthFailed`) antes de qualquer
+    // heuristica textual: quando o servico Polkit esta fora do ar (fail-closed), o texto
+    // interno do `AccessDenied` pode citar `ServiceUnknown` de `org.freedesktop.PolicyKit1`,
+    // o que NAO significa que `org.nvpanel.Daemon` esteja indisponivel.
+    if matches!(&err, zbus::Error::FDO(fdo_err) if matches!(
+        fdo_err.as_ref(),
+        zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_)
+    )) {
+        if service_label == DAEMON_SERVICE {
+            return (
+                format!("{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"),
+                false,
+            );
+        }
+        return (format!("{action}: acesso negado ({raw})"), false);
+    }
+
     let is_transport = match &err {
         zbus::Error::InputOutput(_) => true,
         zbus::Error::FDO(fdo_err) => matches!(
@@ -646,19 +786,6 @@ pub(crate) fn classify_zbus_error(
         );
     }
 
-    if matches!(&err, zbus::Error::FDO(fdo_err) if matches!(
-        fdo_err.as_ref(),
-        zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_)
-    )) {
-        if service_label == DAEMON_SERVICE {
-            return (
-                format!("{action}: Autorizacao Polkit negada ou cancelada pelo usuario ({raw})"),
-                false,
-            );
-        }
-        return (format!("{action}: acesso negado ({raw})"), false);
-    }
-
     (format!("{action}: {raw}"), is_transport)
 }
 
@@ -677,6 +804,11 @@ trait Daemon {
     fn get_boot_profile(&self) -> zbus::Result<GpuProfile>;
     fn list_leases(&self) -> zbus::Result<Vec<LeaseInfo>>;
     fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
+    fn list_edid_custom_modes(&self, output_name: &str) -> zbus::Result<Vec<CustomModeRequest>>;
+    fn get_display_scaling_capabilities(
+        &self,
+        output_name: &str,
+    ) -> zbus::Result<DisplayScalingCapabilities>;
 
     // Metodos mutaveis (protegidos por Polkit no daemon)
     #[zbus(allow_interactive_auth)]
@@ -705,6 +837,15 @@ trait Daemon {
 
     #[zbus(allow_interactive_auth)]
     fn release_lease(&self, lease_id: &str) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn add_edid_custom_mode(&self, req: &CustomModeRequest) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn remove_edid_custom_mode(&self, output_name: &str, mode_index: u32) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn reset_edid_override(&self, output_name: &str) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -752,6 +893,7 @@ pub struct KdeSnapshot {
     pub diagnostics: KdeDiagnostics,
     pub outputs: Vec<DisplayOutputInfo>,
     pub pending_change: PendingDisplayChange,
+    pub scaling_capabilities: BTreeMap<String, DisplayScalingCapabilities>,
 }
 
 async fn run_ipc_with_timeout<T, F>(
@@ -835,6 +977,14 @@ pub async fn fetch_daemon_logs() -> Result<Vec<(u64, String, String)>, String> {
 
 pub async fn apply_vf_curve(point_offsets_khz: BTreeMap<u8, i32>) -> Result<(), String> {
     default_client().apply_vf_curve(point_offsets_khz).await
+}
+
+pub async fn get_display_scaling_capabilities(
+    output_name: String,
+) -> Result<DisplayScalingCapabilities, String> {
+    default_client()
+        .get_display_scaling_capabilities(output_name)
+        .await
 }
 
 // --- Agente KDE (`org.nvpanel.Kde`) ---
@@ -980,5 +1130,58 @@ mod tests {
     fn timeout_constants_preserve_polkit_hierarchy() {
         assert!(READ_TIMEOUT < WRITE_TIMEOUT);
         assert!(WRITE_TIMEOUT < POLKIT_WRITE_TIMEOUT);
+    }
+
+    #[test]
+    fn classify_zbus_error_prioritizes_access_denied_over_polkit_service_unknown() {
+        // Quando `org.freedesktop.PolicyKit1` esta indisponivel (fail-closed), o daemon retorna
+        // `AccessDenied` contendo `ServiceUnknown` na mensagem interna. Nao deve ser classificado
+        // como indisponibilidade do `org.nvpanel.Daemon` nem invalidar a conexao.
+        let polkit_unavailable = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from(
+                "falha ao consultar autoridade Polkit (fail-closed): org.freedesktop.DBus.Error.ServiceUnknown",
+            ),
+        )));
+        let (msg, invalidate) = classify_zbus_error(
+            DAEMON_SERVICE,
+            DAEMON_UNIT_HINT,
+            "falha ao injetar modo EDID customizado",
+            polkit_unavailable,
+        );
+        assert!(!invalidate);
+        assert!(msg.contains("Autorizacao Polkit negada"));
+        assert!(!msg.contains("indisponivel (verifique"));
+    }
+
+    #[test]
+    fn should_fallback_edid_to_kde_never_masks_polkit_denial_or_authority_unavailable() {
+        let polkit_denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from("autorizacao Polkit negada"),
+        )));
+        let polkit_fail_closed = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            String::from(
+                "falha ao consultar autoridade Polkit (fail-closed): ServiceUnknown org.freedesktop.PolicyKit1",
+            ),
+        )));
+        let auth_failed = zbus::Error::FDO(Box::new(zbus::fdo::Error::AuthFailed(String::from(
+            "auth failed",
+        ))));
+        assert!(!should_fallback_edid_to_kde(&polkit_denied));
+        assert!(!should_fallback_edid_to_kde(&polkit_fail_closed));
+        assert!(!should_fallback_edid_to_kde(&auth_failed));
+
+        // Permite fallback apenas quando o proprio daemon/metodo/debugfs esta indisponivel.
+        let daemon_missing = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+            String::from("org.nvpanel.Daemon"),
+        )));
+        let unknown_method = zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
+            String::from("AddEdidCustomMode"),
+        )));
+        let debugfs_missing = zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed(String::from(
+            "debugfs edid_override indisponivel em '/sys/kernel/debug/dri/1/DP-1/edid_override'",
+        ))));
+        assert!(should_fallback_edid_to_kde(&daemon_missing));
+        assert!(should_fallback_edid_to_kde(&unknown_method));
+        assert!(should_fallback_edid_to_kde(&debugfs_missing));
     }
 }

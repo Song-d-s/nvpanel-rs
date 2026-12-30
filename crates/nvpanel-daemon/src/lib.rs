@@ -1,4 +1,5 @@
 pub mod dbus_service;
+pub mod edid_override;
 pub mod hw;
 pub mod leases;
 pub mod polkit;

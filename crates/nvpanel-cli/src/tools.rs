@@ -9,7 +9,7 @@ use nvpanel_core::{
 };
 
 const CVT_USAGE: &str =
-    "uso: nvpanel-cli cvt <width> <height> <refresh_hz> [--timing reduced|full]";
+    "uso: nvpanel-cli cvt <width> <height> <refresh_hz> [--timing native|cvt-rb2|reduced|full]";
 const GAMESCOPE_USAGE: &str =
     "uso: nvpanel-cli gamescope <w> <h> <out_w> <out_h> <hz> [--no-stretch] [-- <cmd...>]";
 
@@ -34,11 +34,9 @@ pub enum CvtCliAction {
 }
 
 fn parse_timing(raw: &str) -> Result<TimingStandard> {
-    match raw.to_ascii_lowercase().as_str() {
-        "reduced" => Ok(TimingStandard::Reduced),
-        "full" => Ok(TimingStandard::Full),
-        other => bail!("timing invalido '{other}': use 'reduced' ou 'full'"),
-    }
+    TimingStandard::from_config_str(raw).ok_or_else(|| {
+        anyhow::anyhow!("timing invalido '{raw}': use 'native', 'cvt-rb2', 'reduced' ou 'full'")
+    })
 }
 
 pub fn parse_cvt_args(args: &[String]) -> Result<CvtCliAction> {
@@ -63,7 +61,7 @@ pub fn parse_cvt_args(args: &[String]) -> Result<CvtCliAction> {
         parse_hz_to_mhz(&args[2]).map_err(|err| anyhow::anyhow!("refresh invalido: {err}"))?;
 
     let timing = match &args[3..] {
-        [] => TimingStandard::Reduced,
+        [] => TimingStandard::ReducedV2,
         [flag, val] if flag == "--timing" => parse_timing(val)?,
         [single] if single.starts_with("--timing=") => parse_timing(&single["--timing=".len()..])?,
         _ => bail!("{CVT_USAGE}"),
@@ -79,8 +77,10 @@ pub fn parse_cvt_args(args: &[String]) -> Result<CvtCliAction> {
 
 pub fn format_cvt_preview(preview: &CvtTimingPreview) -> String {
     let standard = match preview.timing {
-        TimingStandard::Reduced => "CVT-RB (reduced)",
+        TimingStandard::Reduced => "CVT-RB v1 (reduced)",
         TimingStandard::Full => "CVT 1.2 (full)",
+        TimingStandard::ReducedV2 => "CVT-RB v2 (cvt-rb2)",
+        TimingStandard::NativeMatched => "Native-Matched (fallback CVT-RB v2 sem EDID)",
     };
 
     [
@@ -316,7 +316,16 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 refresh_mhz: 143_998,
-                timing: TimingStandard::Reduced,
+                timing: TimingStandard::ReducedV2,
+            }
+        );
+        assert_eq!(
+            parse_cvt_args(&s(&["1920", "1080", "180", "--timing", "native"])).unwrap(),
+            CvtCliAction::Compute {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 180_000,
+                timing: TimingStandard::NativeMatched,
             }
         );
         assert_eq!(
@@ -346,7 +355,7 @@ mod tests {
         let preview = compute_cvt_timing(1920, 1080, 60_000, TimingStandard::Reduced).unwrap();
         let text = format_cvt_preview(&preview);
         for needle in [
-            "CVT-RB (reduced)",
+            "CVT-RB v1 (reduced)",
             "138.500 MHz",
             "2080 / 160 px",
             "1111 / 31 linhas",

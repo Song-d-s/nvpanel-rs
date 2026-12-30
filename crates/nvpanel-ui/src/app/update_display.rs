@@ -3,11 +3,13 @@
 use crate::app::NvPanelApp;
 use crate::ipc;
 use crate::state::{
-    evaluate_custom_mode_edid, read_output_edid_limits, ColorChannelSelection, Message, ToastLevel,
+    evaluate_custom_mode_edid, parse_edid_range_limits_simple, read_output_edid_bytes,
+    ColorChannelSelection, Message, ToastLevel,
 };
 use iced::{clipboard, Task};
 use nvpanel_core::{
-    compute_cvt_timing, ColorCalibration, ColorRangeKind, ColorSpaceKind, PendingDisplayChange,
+    compute_edid_aware_timing_preview, ColorCalibration, ColorRangeKind, ColorSpaceKind,
+    PendingDisplayChange,
 };
 
 impl NvPanelApp {
@@ -15,7 +17,11 @@ impl NvPanelApp {
         match message {
             Message::SelectOutput(name) => {
                 self.selected_output = Some(name.clone());
-                self.selected_edid_limits = read_output_edid_limits(&name);
+                self.selected_edid_bytes = read_output_edid_bytes(&name);
+                self.selected_edid_limits = self
+                    .selected_edid_bytes
+                    .as_deref()
+                    .and_then(parse_edid_range_limits_simple);
                 if let Some(out) = self.outputs.iter().find(|o| o.name == name) {
                     self.applied.display.selected_mode_id = out.current_mode_id.clone();
                     self.staged.display.selected_mode_id = out.current_mode_id.clone();
@@ -83,7 +89,8 @@ impl NvPanelApp {
                 match self.custom_mode_form.build_request(&out_name) {
                     Ok(req) => {
                         if let Some(ref limits) = self.selected_edid_limits {
-                            match compute_cvt_timing(
+                            match compute_edid_aware_timing_preview(
+                                self.selected_edid_bytes.as_deref(),
                                 req.width,
                                 req.height,
                                 req.refresh_mhz,
