@@ -14,6 +14,10 @@
 </div>
 
 <p align="center">
+  <img src="docs/assets/demo.gif" alt="nvpanel-rs demo on KDE Plasma 6 Wayland" width="800" />
+</p>
+
+<p align="center">
   <img src="docs/assets/overview.png" alt="nvpanel-rs System Overview on KDE Plasma 6 Wayland" width="960" />
   <br />
   <sub><strong>System Overview:</strong> live GPU telemetry, daemon/KDE session status, NVKMS ABI check, and NvAPI V/F status on KDE Plasma 6 (Wayland).</sub>
