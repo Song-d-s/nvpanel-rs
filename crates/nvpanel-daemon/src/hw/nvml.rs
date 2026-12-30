@@ -13,7 +13,7 @@ use nvpanel_core::{FanMode, GpuTelemetry};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 fn log_nvml_read<T: Default>(field: &str, res: Result<T, NvmlError>) -> T {
     match res {
@@ -752,8 +752,46 @@ impl GpuBackend for RealGpuBackend {
             first_err.get_or_insert(err);
         }
         if crate::hw::nvapi::VF_WRITE_VALIDATED {
-            if let Err(err) = self.reset_vf_point_offsets() {
+            if self.nvapi.is_none() {
+                warn!(
+                    "NvAPI indisponivel durante reset_to_stock; offsets da curva V/F nao puderam ser verificados/zerados"
+                );
+            } else if let Err(err) = self.reset_vf_point_offsets() {
                 first_err.get_or_insert(err);
+            } else {
+                match self.read_vf_curve() {
+                    Ok(reading) => {
+                        let nonzero = reading.points.iter().filter(|p| p.offset_khz != 0).count();
+                        if nonzero > 0 {
+                            warn!(
+                                nonzero_vf_points = nonzero,
+                                "offsets V/F nao-zero persistiram apos reset_vf_point_offsets; tentando novamente"
+                            );
+                            if let Err(err) = self.reset_vf_point_offsets() {
+                                first_err.get_or_insert(err);
+                            } else if let Ok(retry_reading) = self.read_vf_curve() {
+                                let remaining = retry_reading
+                                    .points
+                                    .iter()
+                                    .filter(|p| p.offset_khz != 0)
+                                    .count();
+                                if remaining > 0 {
+                                    first_err.get_or_insert(HwError::Nvml(format!(
+                                        "reset V/F incompleto: {remaining} ponto(s) ainda com offset != 0"
+                                    )));
+                                }
+                            }
+                        }
+                        info!(
+                            power_default_mw = limits.power_default_mw,
+                            vf_points = reading.points.len(),
+                            "reset_to_stock verificado (power/core/mem/fan/VF em stock)"
+                        );
+                    }
+                    Err(err) => {
+                        warn!("nao foi possivel verificar readback V/F apos reset_to_stock: {err}");
+                    }
+                }
             }
         }
         if limits.locked_clocks_supported {

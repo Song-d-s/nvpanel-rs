@@ -367,13 +367,53 @@ pub fn stabilize_vf_flatline_for_temp_drift(
         }
     }
 
+    // Quando a GPU esta mais quente (drift termico Pascal), a cauda `tail` pode cair
+    // 1..2 bins abaixo dos pontos de prefixo imediatamente anteriores (ex.: idx 44 em 1883 MHz
+    // enquanto idx 45..79 estabilizam em 1870 MHz, embora antes do recorte idx 44 <= idx 45).
+    // Recorta tambem esse prefixo contiguo excedente SOMENTE quando o prefixo ja era
+    // monotonico em relacao ao ponto ancora bruto (`eff <= anchor_raw_eff`) e dentro de
+    // `VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ`, preservando a rejeicao de curvas quebradas abaixo do plato.
+    let anchor_raw_off = *point_offsets_khz.get(&tail[0].index)?;
+    let anchor_raw_eff = effective_vf_freq_khz(tail[0].base_freq_khz, anchor_raw_off);
+    let mut effective_start_index = tail[0].index;
+    let mut next_raw_eff = anchor_raw_eff;
+    for pos in (0..start_pos).rev() {
+        let p = sorted[pos];
+        let Some(&off) = point_offsets_khz.get(&p.index) else {
+            break;
+        };
+        let eff = effective_vf_freq_khz(p.base_freq_khz, off);
+        if eff <= cap_khz {
+            break;
+        }
+        if eff > next_raw_eff {
+            // Prefixo ja violava monotonia antes mesmo do recorte do plato; nao mascarar.
+            break;
+        }
+        let trim_khz = eff - cap_khz;
+        if trim_khz > VF_THERMAL_FLATLINE_DRIFT_MAX_KHZ {
+            return None;
+        }
+        let adjusted_off = i64::from(cap_khz) - i64::from(p.base_freq_khz);
+        if !(i64::from(VF_POINT_OFFSET_MIN_KHZ)..=i64::from(VF_POINT_OFFSET_MAX_KHZ))
+            .contains(&adjusted_off)
+        {
+            return None;
+        }
+        stabilized.insert(p.index, adjusted_off as i32);
+        adjusted_count += 1;
+        max_trim_khz = max_trim_khz.max(trim_khz);
+        effective_start_index = p.index;
+        next_raw_eff = eff;
+    }
+
     if adjusted_count == 0 {
         return None;
     }
 
     Some(VfFlatlineStabilization {
         offsets: stabilized,
-        start_index: tail[0].index,
+        start_index: effective_start_index,
         end_index: last_pt.index,
         cap_khz,
         adjusted_count,
@@ -1372,5 +1412,95 @@ mod tests {
         assert!(err_above_900.to_string().contains("(900.5 mV)"));
         assert_eq!(format_vf_voltage_mv(893_750), "893.75");
         assert_eq!(format_vf_voltage_mv(900_000), "900");
+    }
+
+    #[test]
+    fn stabilize_vf_flatline_trims_warm_prefix_boundary_above_cap() {
+        // Reproduz o caso real observado em GTX 1060 quente (>= 55 C):
+        // idx 43..44 tem offset constante +212.5 MHz (prefixo), idx 45..50 formam a cauda
+        // achatada; apos drift termico, idx 50 cai para 1870 MHz enquanto idx 44 fica em 1883 MHz.
+        let points = vec![
+            VfPoint {
+                index: 43,
+                voltage_uv: 881_250,
+                base_freq_khz: 1_658_000,
+                effective_freq_khz: 1_658_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 44,
+                voltage_uv: 893_750,
+                base_freq_khz: 1_670_500,
+                effective_freq_khz: 1_670_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 45,
+                voltage_uv: 900_000,
+                base_freq_khz: 1_683_000,
+                effective_freq_khz: 1_683_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 46,
+                voltage_uv: 912_500,
+                base_freq_khz: 1_695_500,
+                effective_freq_khz: 1_695_500,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 47,
+                voltage_uv: 925_000,
+                base_freq_khz: 1_721_000,
+                effective_freq_khz: 1_721_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 48,
+                voltage_uv: 937_500,
+                base_freq_khz: 1_746_000,
+                effective_freq_khz: 1_746_000,
+                offset_khz: 0,
+            },
+            VfPoint {
+                index: 49,
+                voltage_uv: 950_000,
+                base_freq_khz: 1_898_000,
+                effective_freq_khz: 1_898_000,
+                offset_khz: 0,
+            },
+        ];
+
+        let mut offsets = BTreeMap::new();
+        offsets.insert(43, 212_500); // 1_870_500 kHz -> 500 kHz acima do cap (1_870_000)
+        offsets.insert(44, 212_500); // 1_883_000 kHz -> 13 MHz acima do cap
+        offsets.insert(45, 212_500); // 1_895_500 kHz (ancora da cauda)
+        offsets.insert(46, 200_000); // 1_895_500 kHz
+        offsets.insert(47, 174_500); // 1_895_500 kHz
+        offsets.insert(48, 149_500); // 1_895_500 kHz
+        offsets.insert(49, -28_000); // 1_870_000 kHz (cap termico)
+
+        let stabilized = stabilize_vf_flatline_for_temp_drift(&points, &offsets)
+            .expect("deve estabilizar o plato e o prefixo excedente");
+        assert_eq!(stabilized.cap_khz, 1_870_000);
+        assert_eq!(stabilized.start_index, 43);
+        assert_eq!(
+            effective_vf_freq_khz(1_670_500, stabilized.offsets[&44]),
+            1_870_000
+        );
+        assert_eq!(
+            effective_vf_freq_khz(1_683_000, stabilized.offsets[&45]),
+            1_870_000
+        );
+
+        let normalized = normalize_and_stabilize_vf_offsets(&points, &offsets)
+            .expect("curva estabilizada deve passar na validacao de monotonia");
+        for pt in &points {
+            assert!(
+                effective_vf_freq_khz(pt.base_freq_khz, normalized[&pt.index]) <= 1_870_000,
+                "ponto #{} excedeu o cap estabilizado",
+                pt.index
+            );
+        }
     }
 }
