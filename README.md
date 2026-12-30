@@ -101,16 +101,33 @@ All cross-process communication uses flat D-Bus contracts (`zbus`, with zero `Op
 
 See [SECURITY.md](SECURITY.md) for the complete threat and hardening overview and vulnerability reporting process.
 
-## Hardware & Driver Compatibility Matrix
+## Compatibility Matrix
 
-| Component / Platform | Status | Notes |
-| --- | --- | --- |
-| Arch Linux / CachyOS (`linux-cachyos-lts`) | Validated | Primary target with native `./install.sh` and `PKGBUILD` packaging. |
-| KDE Plasma 6 (Wayland, `libkscreen` / `kscreen-doctor`) | Validated | Required for display modes, 15s rollback, and SDR/HDR ICC assignment. |
-| NVIDIA GTX 1060 6GB (Pascal / GP106) | Validated | Empirically verified under 3D load (`vkgears`, 0 Xids): Power Limit, Temp Limit (`60..=92 C`), Core/Mem offsets, Fan Control, and V/F Curve undervolting. |
-| NVIDIA Driver `580.196.11` | Validated | Matches the vendored MIT NVKMS headers in `headers/nvidia-580.196.11/`. |
-| Turing / Ampere / Ada / Blackwell GPUs | Untested | Core NVML controls are standard, but V/F curve write behavior has not yet been empirically validated outside Pascal. |
-| Non-KDE Wayland Compositors | Unsupported | `nvpanel-kde` specifically targets KWin 6 via `kscreen-doctor`. |
+### NVIDIA GPUs & Drivers
+
+| Architecture / Series | Example Models | Driver Stack | Core Features (Clocks/VF, Fan Curve, Telemetry) | Status |
+| --- | --- | --- | --- | --- |
+| Pascal (GTX 10 Series) | GTX 1060 6GB (GP106, VBIOS `86.06.45.00.02`) | Proprietary `580.196.11` (CachyOS, kernel `6.18.68-1-cachyos-lts`) | Power/Temp Limit, Core/Mem offsets, Fan Curve, Telemetry, NvAPI V/F Read/Write (`2x GPC2CLK`), NVKMS Digital Vibrance & Color Output | **Verified** |
+| Maxwell (GTX 900 Series) | GTX 970 / GTX 980 Ti | Proprietary | NVML Telemetry/Power/Fan expected; NvAPI V/F (`2x GPC2CLK`) unverified | Untested - Needs Tester |
+| Turing (RTX 20 / GTX 16 Series) | GTX 1660 / RTX 2070 | Proprietary / Open Kernel Module | NVML Telemetry, Power/Temp, Locked Clocks (`arch_supports_locked_clocks`); NvAPI V/F (`1x GPCCLK`) unverified | Untested - Needs Tester |
+| Ampere (RTX 30 Series) | RTX 3060 / RTX 3080 | Proprietary / Open Kernel Module | NVML Telemetry, Power/Temp, Locked Clocks; NvAPI V/F (`1x GPCCLK`) and Open Kernel Module NVKMS unverified | Untested - Needs Tester |
+| Ada Lovelace (RTX 40 Series) | RTX 4070 / RTX 4090 | Proprietary / Open Kernel Module | NVML Telemetry, Power/Temp, Locked Clocks; NvAPI V/F (`1x GPCCLK`) and Open Kernel Module NVKMS unverified | Untested - Needs Tester |
+| Blackwell (RTX 50 Series) | RTX 5070 / RTX 5090 | Open Kernel Module | NVML Telemetry, Power/Temp, Locked Clocks; NvAPI V/F and NVKMS ABI unverified | Untested - Needs Tester |
+| Hybrid / PRIME Laptops (Optimus) | Intel/AMD iGPU + NVIDIA dGPU | Proprietary / Open Kernel Module | Multi-GPU DRM connector scanning implemented; runtime D3/RTD3 sleep and dGPU tuning unverified | Untested - Needs Tester |
+
+### Wayland Compositors & Display
+
+| Compositor | Custom Modes / EDID | Rollback Safety | Multi-Monitor | Status |
+| --- | --- | --- | --- | --- |
+| KDE Plasma 6 (`kwin 6.8.4`) | DisplayID 1.2 EDID override (`nvpanel-daemon`) + `kscreen-doctor` bridge | 15s automatic rollback (`DisplayRollbackManager`) | Per-output modes, ICC v2.4, and NVKMS vibrance | **Verified** |
+| Hyprland | Daemon EDID override is DRM-level; no `hyprctl` session backend yet | Not implemented (requires session backend) | Not implemented | Planned - Needs Backend |
+| Sway / wlroots | Daemon EDID override is DRM-level; no `wlr-randr` / `zwlr_output_manager_v1` backend yet | Not implemented (requires session backend) | Not implemented | Planned - Needs Backend |
+| GNOME / Mutter | Daemon EDID override is DRM-level; no `org.gnome.Mutter.DisplayConfig` backend yet | Not implemented (requires session backend) | Not implemented | Planned - Needs Backend |
+| COSMIC | Daemon EDID override is DRM-level; no `cosmic-randr` backend yet | Not implemented (requires session backend) | Not implemented | Planned - Needs Backend |
+| Niri | Daemon EDID override is DRM-level; no `niri msg` backend yet | Not implemented (requires session backend) | Not implemented | Planned - Needs Backend |
+
+Tested `nvpanel-rs` on a different GPU, driver branch, or Wayland compositor? Open a [Hardware Compatibility Report](https://github.com/eduualvesss/nvpanel-rs/issues/new?template=hardware_report.yml) or submit a pull request updating this matrix.
+Want to contribute code, tests, or a new compositor backend? Start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 **Important Hardware and Scope Caveats:**
 
@@ -287,6 +304,7 @@ nvpanel-rs/
 
 ### Technical Documentation
 
+- [Contributing Guide](CONTRIBUTING.md)
 - [Consolidated Architecture & Threat Model](docs/arquitetura_nvpanel_rs_v2.md)
 - [Technical Context & Hardware Validation Log](docs/CONTEXTO_PROJETO.md)
 - [Empirical Validation & Local Packaging Runbook](docs/VALIDACAO_EMPIRICA_FASE4.md)

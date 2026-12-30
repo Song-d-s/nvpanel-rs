@@ -1,0 +1,87 @@
+name: Hardware Compatibility Report
+description: Report test results on an NVIDIA GPU, driver version, or Wayland compositor to update the README Compatibility Matrix.
+labels: ["documentation", "hardware-required"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing `nvpanel-rs` on your setup. This report helps verify new GPU generations, driver stacks, and Wayland compositors in the `README.md` Compatibility Matrix.
+
+  - type: input
+    id: gpu_arch
+    attributes:
+      label: GPU Model and Architecture
+      description: Exact GPU model, architecture/series, and whether this is a desktop or hybrid PRIME/Optimus laptop.
+      placeholder: "NVIDIA GeForce RTX 4070 (Ada Lovelace, desktop)"
+    validations:
+      required: true
+
+  - type: input
+    id: driver_version
+    attributes:
+      label: NVIDIA Driver Version
+      description: Output of `cat /proc/driver/nvidia/version` or `nvidia-smi`.
+      placeholder: "570.124.04"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: driver_stack
+    attributes:
+      label: NVIDIA Kernel Module Type
+      options:
+        - Proprietary (`nvidia`)
+        - Open Kernel Module (`nvidia-open`)
+    validations:
+      required: true
+
+  - type: input
+    id: distro_kernel
+    attributes:
+      label: Distribution and Kernel
+      placeholder: "Arch Linux, 6.13.x"
+    validations:
+      required: true
+
+  - type: input
+    id: compositor
+    attributes:
+      label: Wayland Compositor and Version
+      placeholder: "KDE Plasma 6.3 (kwin 6.3.x) / Hyprland 0.47 / Sway 1.10"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: features_tested
+    attributes:
+      label: Features Verified Working
+      description: Check only the features you empirically tested on this setup.
+      options:
+        - label: GPU Telemetry (`nvpanel-cli status` / `overview` / `realtime`)
+        - label: Power Limit and Temperature Limit
+        - label: Core and Memory Clock Offsets
+        - label: Fan Control (Auto / Manual / Custom Curve)
+        - label: NvAPI V/F Curve Read (`nvpanel-cli vf-curve`)
+        - label: NvAPI V/F Curve Write and Restore
+        - label: Custom Display Modes / EDID Override
+        - label: 15s Display Rollback Safety
+        - label: NVKMS Digital Vibrance / Color Space & Range
+        - label: ICC v2.4 Color Calibration (SDR / HDR)
+        - label: Per-Game Profile Leases (`nvpanel-run`)
+
+  - type: textarea
+    id: status_output
+    attributes:
+      label: Output of `nvpanel-cli status` and `nvpanel-cli display diagnostics`
+      description: Paste read-only diagnostics output (redact any personal hostnames if needed).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Caveats, Failures, or Notes
+      description: Note any unsupported features, NVKMS ABI mismatches, clock scaling differences (e.g. 1x vs 2x V/F divisor), or Xid errors observed in `dmesg`.
+    validations:
+      required: false
