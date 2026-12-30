@@ -4,8 +4,8 @@
 
 use nvpanel_core::{
     ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
-    DisplayOutputInfo, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange,
-    SystemDiagnostics, VfPoint,
+    DisplayOutputInfo, DisplayScalingCapabilities, GpuProfile, GpuTelemetry, KdeDiagnostics,
+    LeaseInfo, PendingDisplayChange, SystemDiagnostics, VfPoint,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -368,31 +368,65 @@ impl IpcClient {
         .await
     }
 
+    pub async fn get_display_scaling_capabilities(
+        &self,
+        output_name: String,
+    ) -> Result<DisplayScalingCapabilities, String> {
+        self.run_daemon_call(READ_TIMEOUT, async {
+            let (_conn, proxy) = self.connect_daemon().await?;
+            proxy
+                .get_display_scaling_capabilities(&output_name)
+                .await
+                .map_err(|err| {
+                    daemon_err(
+                        &format!("falha ao consultar capacidades de scaling de '{output_name}'"),
+                        err,
+                    )
+                })
+        })
+        .await
+    }
+
     // --- Agente KDE (`org.nvpanel.Kde`) ---
 
     pub async fn fetch_kde_snapshot(&self) -> Result<KdeSnapshot, String> {
-        self.run_kde_call(READ_TIMEOUT, async {
-            let (_conn, proxy) = self.connect_kde().await?;
-            let diagnostics = proxy
-                .get_diagnostics()
-                .await
-                .map_err(|err| kde_err("org.nvpanel.Kde offline ou indisponivel", err))?;
-            let outputs = proxy
-                .list_outputs()
-                .await
-                .map_err(|err| kde_err("falha em ListOutputs do agente KDE", err))?;
-            let pending_change = proxy
-                .get_pending_change()
-                .await
-                .map_err(|err| kde_err("falha em GetPendingChange do agente KDE", err))?;
-
-            Ok(KdeSnapshot {
-                diagnostics,
-                outputs,
-                pending_change,
+        let (diagnostics, outputs, pending_change) = self
+            .run_kde_call(READ_TIMEOUT, async {
+                let (_conn, proxy) = self.connect_kde().await?;
+                let diagnostics = proxy
+                    .get_diagnostics()
+                    .await
+                    .map_err(|err| kde_err("org.nvpanel.Kde offline ou indisponivel", err))?;
+                let outputs = proxy
+                    .list_outputs()
+                    .await
+                    .map_err(|err| kde_err("falha em ListOutputs do agente KDE", err))?;
+                let pending_change = proxy
+                    .get_pending_change()
+                    .await
+                    .map_err(|err| kde_err("falha em GetPendingChange do agente KDE", err))?;
+                Ok((diagnostics, outputs, pending_change))
             })
+            .await?;
+
+        let mut scaling_capabilities = BTreeMap::new();
+        for out in &outputs {
+            if out.connected {
+                if let Ok(caps) = self
+                    .get_display_scaling_capabilities(out.name.clone())
+                    .await
+                {
+                    scaling_capabilities.insert(out.name.clone(), caps);
+                }
+            }
+        }
+
+        Ok(KdeSnapshot {
+            diagnostics,
+            outputs,
+            pending_change,
+            scaling_capabilities,
         })
-        .await
     }
 
     pub async fn fetch_pending_change(&self) -> Result<PendingDisplayChange, String> {
@@ -449,14 +483,40 @@ impl IpcClient {
     }
 
     pub async fn add_custom_mode(&self, req: CustomModeRequest) -> Result<(), String> {
-        self.run_kde_call(WRITE_TIMEOUT, async {
-            let (_conn, proxy) = self.connect_kde().await?;
-            proxy
-                .add_custom_mode(&req)
+        let edid_res = self
+            .run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
+                let (_conn, proxy) = self.connect_daemon().await?;
+                proxy
+                    .add_edid_custom_mode(&req)
+                    .await
+                    .map_err(|err| daemon_err("falha ao injetar modo EDID customizado", err))
+            })
+            .await;
+
+        match edid_res {
+            Ok(()) => {
+                // Aguarda brevemente o KWin processar o uevent DRM change antes do refresh.
+                tokio::time::sleep(Duration::from_millis(850)).await;
+                Ok(())
+            }
+            Err(err)
+                if err.contains("indisponivel")
+                    || err.contains("ServiceUnknown")
+                    || err.contains("UnknownMethod")
+                    || err.contains("debugfs")
+                    || err.contains("conectar no System D-Bus") =>
+            {
+                self.run_kde_call(WRITE_TIMEOUT, async {
+                    let (_conn, proxy) = self.connect_kde().await?;
+                    proxy
+                        .add_custom_mode(&req)
+                        .await
+                        .map_err(|kde_e| kde_err("falha ao adicionar modo customizado", kde_e))
+                })
                 .await
-                .map_err(|err| kde_err("falha ao adicionar modo customizado", err))
-        })
-        .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn remove_custom_mode(
@@ -464,6 +524,40 @@ impl IpcClient {
         output_name: String,
         mode_index: u32,
     ) -> Result<(), String> {
+        let removed_edid = match self
+            .run_daemon_call(READ_TIMEOUT, async {
+                let (_conn, proxy) = self.connect_daemon().await?;
+                proxy
+                    .list_edid_custom_modes(&output_name)
+                    .await
+                    .map_err(|err| daemon_err("falha ao listar modos EDID customizados", err))
+            })
+            .await
+        {
+            Ok(modes) if usize::try_from(mode_index).is_ok_and(|idx| idx < modes.len()) => {
+                self.run_daemon_call(POLKIT_WRITE_TIMEOUT, async {
+                    let (_conn, proxy) = self.connect_daemon().await?;
+                    proxy
+                        .remove_edid_custom_mode(&output_name, mode_index)
+                        .await
+                        .map_err(|err| {
+                            daemon_err(
+                                &format!("falha ao remover modo EDID customizado #{mode_index}"),
+                                err,
+                            )
+                        })
+                })
+                .await?;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                true
+            }
+            _ => false,
+        };
+
+        if removed_edid {
+            return Ok(());
+        }
+
         self.run_kde_call(WRITE_TIMEOUT, async {
             let (_conn, proxy) = self.connect_kde().await?;
             proxy
@@ -677,6 +771,11 @@ trait Daemon {
     fn get_boot_profile(&self) -> zbus::Result<GpuProfile>;
     fn list_leases(&self) -> zbus::Result<Vec<LeaseInfo>>;
     fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
+    fn list_edid_custom_modes(&self, output_name: &str) -> zbus::Result<Vec<CustomModeRequest>>;
+    fn get_display_scaling_capabilities(
+        &self,
+        output_name: &str,
+    ) -> zbus::Result<DisplayScalingCapabilities>;
 
     // Metodos mutaveis (protegidos por Polkit no daemon)
     #[zbus(allow_interactive_auth)]
@@ -705,6 +804,15 @@ trait Daemon {
 
     #[zbus(allow_interactive_auth)]
     fn release_lease(&self, lease_id: &str) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn add_edid_custom_mode(&self, req: &CustomModeRequest) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn remove_edid_custom_mode(&self, output_name: &str, mode_index: u32) -> zbus::Result<()>;
+
+    #[zbus(allow_interactive_auth)]
+    fn reset_edid_override(&self, output_name: &str) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -752,6 +860,7 @@ pub struct KdeSnapshot {
     pub diagnostics: KdeDiagnostics,
     pub outputs: Vec<DisplayOutputInfo>,
     pub pending_change: PendingDisplayChange,
+    pub scaling_capabilities: BTreeMap<String, DisplayScalingCapabilities>,
 }
 
 async fn run_ipc_with_timeout<T, F>(
@@ -835,6 +944,14 @@ pub async fn fetch_daemon_logs() -> Result<Vec<(u64, String, String)>, String> {
 
 pub async fn apply_vf_curve(point_offsets_khz: BTreeMap<u8, i32>) -> Result<(), String> {
     default_client().apply_vf_curve(point_offsets_khz).await
+}
+
+pub async fn get_display_scaling_capabilities(
+    output_name: String,
+) -> Result<DisplayScalingCapabilities, String> {
+    default_client()
+        .get_display_scaling_capabilities(output_name)
+        .await
 }
 
 // --- Agente KDE (`org.nvpanel.Kde`) ---

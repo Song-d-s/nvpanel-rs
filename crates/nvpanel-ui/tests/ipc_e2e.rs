@@ -13,8 +13,8 @@ use common::PrivateDbusBus;
 use nvpanel_core::dbus::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH, KDE_BUS_NAME, KDE_OBJECT_PATH};
 use nvpanel_core::{
     ColorCalibration, ColorProfileTarget, CustomModeRequest, DisplayModeInfo, DisplayOutputInfo,
-    GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange, SystemDiagnostics,
-    TimingStandard, VfPoint,
+    DisplayScalingCapabilities, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo,
+    PendingDisplayChange, SystemDiagnostics, TimingStandard, VfPoint,
 };
 use nvpanel_ui::ipc::IpcClient;
 use std::collections::BTreeMap;
@@ -263,6 +263,25 @@ impl MockDaemonService {
             String::from("IPC"),
             String::from("ok"),
         )])
+    }
+
+    async fn get_display_scaling_capabilities(
+        &self,
+        output_name: String,
+    ) -> fdo::Result<DisplayScalingCapabilities> {
+        self.take_err("get_display_scaling_capabilities")?;
+        Ok(DisplayScalingCapabilities {
+            output_name,
+            kms_scaling_mode_supported: false,
+            kms_scaling_modes: Vec::new(),
+            native_width: 1920,
+            native_height: 1080,
+            max_native_refresh_mhz: 180_000,
+            max_native_hfreq_hz: 200_000,
+            max_native_pclk_khz: 404_000,
+            max_non_native_refresh_mhz: 75_000,
+            native_matched_available: true,
+        })
     }
 
     async fn apply_profile(
@@ -664,6 +683,13 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         .await
         .expect("apply_vf_curve");
 
+    let scaling_caps = client
+        .get_display_scaling_capabilities(String::from("DP-1"))
+        .await
+        .expect("get_display_scaling_capabilities");
+    assert_eq!(scaling_caps.output_name, "DP-1");
+    assert!(scaling_caps.native_matched_available);
+
     // --- KDE (todos os metodos consumidos pela UI via IpcClient) ---
     let kde_snap = client
         .fetch_kde_snapshot()
@@ -671,6 +697,7 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         .expect("fetch_kde_snapshot");
     assert_eq!(kde_snap.diagnostics.nvkms_driver_version, "580.196.11");
     assert_eq!(kde_snap.outputs[0].name, "DP-1");
+    assert!(kde_snap.scaling_capabilities.contains_key("DP-1"));
     assert!(!kde_snap.pending_change.active);
 
     let pending = client
@@ -765,6 +792,7 @@ async fn e2e_ui_ipc_daemon_and_kde_roundtrip() {
         "get_boot_profile",
         "list_leases",
         "get_recent_logs",
+        "get_display_scaling_capabilities",
         "apply_profile",
         "apply_vf_curve",
         "apply_saved_profile",
@@ -1121,7 +1149,7 @@ fn static_parity_ui_ipc_matches_daemon_and_kde_dbus_interfaces() {
         ui_daemon_map, real_daemon_map,
         "divergencia de contrato D-Bus entre nvpanel-ui/src/ipc.rs (trait Daemon) e nvpanel-daemon/src/dbus_service.rs"
     );
-    assert_eq!(ui_daemon_map.len(), 17);
+    assert_eq!(ui_daemon_map.len(), 22);
 
     let ui_kde = extract_block_methods(&ui_ipc, "trait Kde");
     let real_kde =

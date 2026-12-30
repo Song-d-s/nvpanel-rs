@@ -14,17 +14,18 @@ RestartSec=3
 Environment=RUST_LOG=info
 
 # Endurecimento compativel com NVML/NvAPI, /etc/nvpanel, /var/lib/nvpanel,
-# /sys/module/nvidia_drm/parameters/ e /proc/cmdline.
+# /sys/module/nvidia_drm/parameters/, /sys/class/drm, /sys/kernel/debug/dri e /proc/cmdline.
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/etc/nvpanel /var/lib/nvpanel
+ReadWritePaths=/etc/nvpanel /var/lib/nvpanel -/sys/kernel/debug/dri -/sys/class/drm
 ConfigurationDirectory=nvpanel
 StateDirectory=nvpanel
 PrivateTmp=yes
 ProtectKernelTunables=no
 DevicePolicy=closed
 DeviceAllow=char-nvidia rwm
+DeviceAllow=char-drm r
 DeviceAllow=/dev/nvidiactl rwm
 DeviceAllow=/dev/nvidia-modeset rwm
 DeviceAllow=/dev/nvidia-uvm rwm

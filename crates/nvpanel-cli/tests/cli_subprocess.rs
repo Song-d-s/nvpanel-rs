@@ -44,20 +44,30 @@ fn cli_bin_help_cvt_recovery_guide_and_invalid_args() {
     assert_no_forbidden_chars(&help_out, "nvpanel-cli --help stdout");
     assert_no_forbidden_chars(&help_err, "nvpanel-cli --help stderr");
 
-    // cvt 1920 1080 180 (reduced padrao)
+    // cvt 1920 1080 180 (CVT-RB v2 padrao)
     let cvt_rb = Command::new(&bin)
         .args(["cvt", "1920", "1080", "180"])
         .output()
-        .expect("falha ao executar nvpanel-cli cvt reduced");
+        .expect("falha ao executar nvpanel-cli cvt");
     assert_eq!(cvt_rb.status.code(), Some(0));
     let cvt_rb_out = String::from_utf8_lossy(&cvt_rb.stdout);
     let cvt_rb_err = String::from_utf8_lossy(&cvt_rb.stderr);
-    assert!(cvt_rb_out.contains("CVT-RB (reduced)"));
+    assert!(cvt_rb_out.contains("CVT-RB v2 (cvt-rb2)"));
     assert!(cvt_rb_out.contains("1920x1080 @ 180.000 Hz"));
     assert!(cvt_rb_out.contains("Pixel Clock:"));
     assert!(cvt_rb_out.contains("Bandwidth RGB 8b:"));
     assert!(cvt_rb_err.is_empty());
-    assert_no_forbidden_chars(&cvt_rb_out, "nvpanel-cli cvt reduced stdout");
+    assert_no_forbidden_chars(&cvt_rb_out, "nvpanel-cli cvt stdout");
+
+    // cvt 1920 1080 180 --timing reduced (CVT-RB v1)
+    let cvt_rb1 = Command::new(&bin)
+        .args(["cvt", "1920", "1080", "180", "--timing", "reduced"])
+        .output()
+        .expect("falha ao executar nvpanel-cli cvt reduced");
+    assert_eq!(cvt_rb1.status.code(), Some(0));
+    let cvt_rb1_out = String::from_utf8_lossy(&cvt_rb1.stdout);
+    assert!(cvt_rb1_out.contains("CVT-RB v1 (reduced)"));
+    assert_no_forbidden_chars(&cvt_rb1_out, "nvpanel-cli cvt reduced stdout");
 
     // cvt 1920 1080 180 --timing full
     let cvt_full = Command::new(&bin)

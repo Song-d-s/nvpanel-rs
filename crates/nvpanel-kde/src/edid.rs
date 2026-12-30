@@ -146,7 +146,9 @@ pub fn validate_custom_mode_against_edid(
     }
 
     let timing_label = match req.timing {
-        TimingStandard::Reduced => "CVT-RB (Reduzido)",
+        TimingStandard::NativeMatched => "Native-Matched",
+        TimingStandard::ReducedV2 => "CVT-RB v2",
+        TimingStandard::Reduced => "CVT-RB v1 (Reduzido)",
         TimingStandard::Full => "CVT Padrao (Full Blanking)",
     };
 

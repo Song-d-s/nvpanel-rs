@@ -1,6 +1,7 @@
 //! Servico System D-Bus `org.nvpanel.Daemon`, autorizacao Polkit e monitoramento
 //! de desconexoes de clientes via `NameOwnerChanged`.
 
+use crate::edid_override::{EdidOverrideConfig, EdidOverrideError, EdidOverrideManager};
 use crate::hw::backend::HwError;
 use crate::hw::nvapi::{NvApiError, VF_WRITE_VALIDATED};
 use crate::hw::nvml::read_sysfs_bool;
@@ -10,7 +11,7 @@ use crate::hw::worker::{
 use crate::leases::{LeaseError, LeaseManager};
 use crate::polkit::{
     PolkitAuthorizer, PolkitError, ACTION_ACQUIRE_LEASE, ACTION_APPLY_PROFILE,
-    ACTION_MANAGE_PROFILES,
+    ACTION_MANAGE_DISPLAY, ACTION_MANAGE_PROFILES,
 };
 use crate::profiles::{ProfileStore, ProfileStoreError};
 use crate::watchdog::{ApplyLockCoordinator, WatchdogConfig, WatchdogError};
@@ -19,8 +20,8 @@ pub use crate::watchers::{
     spawn_name_owner_watcher, spawn_name_owner_watcher_with_shutdown,
 };
 use nvpanel_core::{
-    CoreError, CoreMode, GpuProfile, GpuTelemetry, LeaseInfo, LogRingBuffer, SystemDiagnostics,
-    VfPoint,
+    CoreError, CoreMode, CustomModeRequest, DisplayScalingCapabilities, GpuProfile, GpuTelemetry,
+    LeaseInfo, LogRingBuffer, SystemDiagnostics, VfPoint,
 };
 use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -74,6 +75,7 @@ pub struct DaemonState {
     safe_mode: Mutex<(bool, String)>,
     vf_clock_divisor: AtomicU32,
     logs: Arc<LogRingBuffer>,
+    edid_override: Arc<EdidOverrideManager>,
 }
 
 impl DaemonState {
@@ -96,7 +98,13 @@ impl DaemonState {
             safe_mode: Mutex::new((config.safe_mode_active, config.safe_mode_reason)),
             vf_clock_divisor: AtomicU32::new(config.vf_clock_divisor),
             logs: Arc::new(LogRingBuffer::default()),
+            edid_override: Arc::new(EdidOverrideManager::new(EdidOverrideConfig::default())),
         }
+    }
+
+    pub fn with_edid_override(mut self, edid_override: Arc<EdidOverrideManager>) -> Self {
+        self.edid_override = edid_override;
+        self
     }
 
     pub fn enter_safe_mode(&self, reason: String) {
@@ -742,6 +750,105 @@ impl DaemonState {
                 polkit_err_to_fdo(err)
             })
     }
+
+    pub async fn list_edid_custom_modes(
+        &self,
+        output_name: &str,
+    ) -> fdo::Result<Vec<CustomModeRequest>> {
+        let mgr = Arc::clone(&self.edid_override);
+        let out = output_name.to_owned();
+        self.runtime
+            .spawn_blocking(move || mgr.list_modes(&out))
+            .await
+            .map_err(|err| fdo::Error::Failed(format!("falha interna EDID list: {err}")))?
+            .map_err(edid_override_err_to_fdo)
+    }
+
+    pub async fn get_display_scaling_capabilities(
+        &self,
+        output_name: &str,
+    ) -> fdo::Result<DisplayScalingCapabilities> {
+        let mgr = Arc::clone(&self.edid_override);
+        let out = output_name.to_owned();
+        self.runtime
+            .spawn_blocking(move || mgr.get_scaling_capabilities(&out))
+            .await
+            .map_err(|err| fdo::Error::Failed(format!("falha interna scaling caps: {err}")))?
+            .map_err(edid_override_err_to_fdo)
+    }
+
+    pub async fn add_edid_custom_mode_as(
+        &self,
+        sender: &str,
+        req: CustomModeRequest,
+    ) -> fdo::Result<()> {
+        self.authorize(sender, ACTION_MANAGE_DISPLAY).await?;
+        let mgr = Arc::clone(&self.edid_override);
+        let req_clone = req.clone();
+        self.runtime
+            .spawn_blocking(move || mgr.add_custom_mode(&req_clone))
+            .await
+            .map_err(|err| fdo::Error::Failed(format!("falha interna EDID add: {err}")))?
+            .map_err(edid_override_err_to_fdo)?;
+        self.log_event(
+            "IPC",
+            format!(
+                "AddEdidCustomMode {}: {}x{}@{}mHz ({})",
+                req.output_name,
+                req.width,
+                req.height,
+                req.refresh_mhz,
+                req.timing.as_kscreen_str()
+            ),
+        );
+        Ok(())
+    }
+
+    pub async fn remove_edid_custom_mode_as(
+        &self,
+        sender: &str,
+        output_name: &str,
+        mode_index: u32,
+    ) -> fdo::Result<()> {
+        self.authorize(sender, ACTION_MANAGE_DISPLAY).await?;
+        let mgr = Arc::clone(&self.edid_override);
+        let out = output_name.to_owned();
+        self.runtime
+            .spawn_blocking(move || mgr.remove_custom_mode(&out, mode_index))
+            .await
+            .map_err(|err| fdo::Error::Failed(format!("falha interna EDID remove: {err}")))?
+            .map_err(edid_override_err_to_fdo)?;
+        self.log_event(
+            "IPC",
+            format!("RemoveEdidCustomMode {output_name} #{mode_index}"),
+        );
+        Ok(())
+    }
+
+    pub async fn reset_edid_override_as(&self, sender: &str, output_name: &str) -> fdo::Result<()> {
+        self.authorize(sender, ACTION_MANAGE_DISPLAY).await?;
+        let mgr = Arc::clone(&self.edid_override);
+        let out = output_name.to_owned();
+        self.runtime
+            .spawn_blocking(move || mgr.reset_output(&out))
+            .await
+            .map_err(|err| fdo::Error::Failed(format!("falha interna EDID reset: {err}")))?
+            .map_err(edid_override_err_to_fdo)?;
+        self.log_event("IPC", format!("ResetEdidOverride {output_name}"));
+        Ok(())
+    }
+}
+
+fn edid_override_err_to_fdo(err: EdidOverrideError) -> fdo::Error {
+    match err {
+        EdidOverrideError::Core(_)
+        | EdidOverrideError::OutOfEdidRange(_)
+        | EdidOverrideError::InvalidModeIndex { .. }
+        | EdidOverrideError::TooManyModes { .. } => fdo::Error::InvalidArgs(err.to_string()),
+        EdidOverrideError::ConnectorNotFound { .. }
+        | EdidOverrideError::DebugfsUnavailable { .. }
+        | EdidOverrideError::Io { .. } => fdo::Error::Failed(err.to_string()),
+    }
 }
 
 /// Interface D-Bus exposta em `/org/nvpanel/Daemon`.
@@ -789,6 +896,22 @@ impl DaemonService {
 
     async fn get_recent_logs(&self) -> fdo::Result<Vec<(u64, String, String)>> {
         Ok(self.state.get_recent_logs())
+    }
+
+    async fn list_edid_custom_modes(
+        &self,
+        output_name: String,
+    ) -> fdo::Result<Vec<CustomModeRequest>> {
+        self.state.list_edid_custom_modes(&output_name).await
+    }
+
+    async fn get_display_scaling_capabilities(
+        &self,
+        output_name: String,
+    ) -> fdo::Result<DisplayScalingCapabilities> {
+        self.state
+            .get_display_scaling_capabilities(&output_name)
+            .await
     }
 
     // --- Metodos mutaveis (com verificacao Polkit obrigatoria) ---
@@ -875,6 +998,38 @@ impl DaemonService {
     ) -> fdo::Result<()> {
         let sender = extract_sender(&header)?;
         self.state.release_lease_as(&sender, &lease_id).await
+    }
+
+    async fn add_edid_custom_mode(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        req: CustomModeRequest,
+    ) -> fdo::Result<()> {
+        let sender = extract_sender(&header)?;
+        self.state.add_edid_custom_mode_as(&sender, req).await
+    }
+
+    async fn remove_edid_custom_mode(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        output_name: String,
+        mode_index: u32,
+    ) -> fdo::Result<()> {
+        let sender = extract_sender(&header)?;
+        self.state
+            .remove_edid_custom_mode_as(&sender, &output_name, mode_index)
+            .await
+    }
+
+    async fn reset_edid_override(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        output_name: String,
+    ) -> fdo::Result<()> {
+        let sender = extract_sender(&header)?;
+        self.state
+            .reset_edid_override_as(&sender, &output_name)
+            .await
     }
 }
 
@@ -1768,6 +1923,7 @@ mod tests {
         assert!(polkit_policy.contains(ACTION_APPLY_PROFILE));
         assert!(polkit_policy.contains(ACTION_MANAGE_PROFILES));
         assert!(polkit_policy.contains(ACTION_ACQUIRE_LEASE));
+        assert!(polkit_policy.contains(ACTION_MANAGE_DISPLAY));
     }
 
     /// Executor minimo baseado apenas em `std::thread::park`, garantindo ausencia

@@ -4,8 +4,8 @@
 
 use crate::{
     ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
-    DisplayOutputInfo, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange,
-    SystemDiagnostics, VfPoint,
+    DisplayOutputInfo, DisplayScalingCapabilities, GpuProfile, GpuTelemetry, KdeDiagnostics,
+    LeaseInfo, PendingDisplayChange, SystemDiagnostics, VfPoint,
 };
 use std::collections::BTreeMap;
 use zbus::zvariant::Type;
@@ -13,6 +13,7 @@ use zbus::zvariant::Type;
 pub const POLKIT_ACTION_APPLY_PROFILE: &str = "org.nvpanel.daemon.apply-profile";
 pub const POLKIT_ACTION_MANAGE_PROFILES: &str = "org.nvpanel.daemon.manage-profiles";
 pub const POLKIT_ACTION_ACQUIRE_LEASE: &str = "org.nvpanel.daemon.acquire-lease";
+pub const POLKIT_ACTION_MANAGE_DISPLAY: &str = "org.nvpanel.daemon.manage-display";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MethodContract {
@@ -34,10 +35,10 @@ fn sig<T: Type>() -> String {
     T::SIGNATURE.to_string()
 }
 
-/// Contrato canonico dos 17 metodos de `org.nvpanel.Daemon`.
+/// Contrato canonico dos 22 metodos de `org.nvpanel.Daemon`.
 pub fn daemon_method_contracts() -> Vec<MethodContract> {
     vec![
-        // Somente leitura (8)
+        // Somente leitura (10)
         MethodContract {
             name: "GetTelemetry",
             is_mutable: false,
@@ -94,7 +95,21 @@ pub fn daemon_method_contracts() -> Vec<MethodContract> {
             arg_signatures: vec![],
             return_signatures: vec![sig::<Vec<(u64, String, String)>>()],
         },
-        // Mutaveis com Polkit fail-closed (9)
+        MethodContract {
+            name: "ListEdidCustomModes",
+            is_mutable: false,
+            polkit_action: "",
+            arg_signatures: vec![sig::<String>()],
+            return_signatures: vec![sig::<Vec<CustomModeRequest>>()],
+        },
+        MethodContract {
+            name: "GetDisplayScalingCapabilities",
+            is_mutable: false,
+            polkit_action: "",
+            arg_signatures: vec![sig::<String>()],
+            return_signatures: vec![sig::<DisplayScalingCapabilities>()],
+        },
+        // Mutaveis com Polkit fail-closed (12)
         MethodContract {
             name: "ApplyProfile",
             is_mutable: true,
@@ -155,6 +170,27 @@ pub fn daemon_method_contracts() -> Vec<MethodContract> {
             name: "ReleaseLease",
             is_mutable: true,
             polkit_action: POLKIT_ACTION_ACQUIRE_LEASE,
+            arg_signatures: vec![sig::<String>()],
+            return_signatures: vec![],
+        },
+        MethodContract {
+            name: "AddEdidCustomMode",
+            is_mutable: true,
+            polkit_action: POLKIT_ACTION_MANAGE_DISPLAY,
+            arg_signatures: vec![sig::<CustomModeRequest>()],
+            return_signatures: vec![],
+        },
+        MethodContract {
+            name: "RemoveEdidCustomMode",
+            is_mutable: true,
+            polkit_action: POLKIT_ACTION_MANAGE_DISPLAY,
+            arg_signatures: vec![sig::<String>(), sig::<u32>()],
+            return_signatures: vec![],
+        },
+        MethodContract {
+            name: "ResetEdidOverride",
+            is_mutable: true,
+            polkit_action: POLKIT_ACTION_MANAGE_DISPLAY,
             arg_signatures: vec![sig::<String>()],
             return_signatures: vec![],
         },
@@ -406,9 +442,9 @@ mod tests {
     #[test]
     fn canonical_contracts_are_unique_and_variant_free() {
         let daemon = daemon_method_contracts();
-        assert_eq!(daemon.len(), 17);
-        assert_eq!(daemon.iter().filter(|m| m.is_mutable).count(), 9);
-        assert_eq!(daemon.iter().filter(|m| !m.is_mutable).count(), 8);
+        assert_eq!(daemon.len(), 22);
+        assert_eq!(daemon.iter().filter(|m| m.is_mutable).count(), 12);
+        assert_eq!(daemon.iter().filter(|m| !m.is_mutable).count(), 10);
 
         let kde = kde_method_contracts();
         assert_eq!(kde.len(), 14);

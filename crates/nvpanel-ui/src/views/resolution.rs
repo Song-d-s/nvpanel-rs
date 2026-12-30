@@ -9,7 +9,10 @@ use crate::views::{offline_service_banner, section_card, status_badge};
 use crate::widgets::view_monitors_section;
 use iced::widget::{button, column, container, pick_list, row, text, text_input, Space};
 use iced::{Alignment, Element, Length};
-use nvpanel_core::{compute_cvt_timing, DisplayModeInfo, GamescopeConfig};
+use nvpanel_core::{
+    analyze_edid_capabilities, compute_edid_aware_timing_preview, DisplayModeInfo,
+    DisplayScalingCapabilities, GamescopeConfig,
+};
 use std::collections::BTreeSet;
 
 pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
@@ -269,6 +272,31 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
         preferred_res,
     );
 
+    let detected_caps = app
+        .scaling_capabilities
+        .get(&output.name)
+        .cloned()
+        .or_else(|| {
+            app.selected_edid_bytes
+                .as_deref()
+                .and_then(analyze_edid_capabilities)
+                .map(|edid_caps| DisplayScalingCapabilities {
+                    output_name: output.name.clone(),
+                    kms_scaling_mode_supported: false,
+                    kms_scaling_modes: Vec::new(),
+                    native_width: edid_caps.native_width,
+                    native_height: edid_caps.native_height,
+                    max_native_refresh_mhz: edid_caps.max_native_refresh_mhz,
+                    max_native_hfreq_hz: edid_caps.max_native_hfreq_hz,
+                    max_native_pclk_khz: edid_caps.max_native_pclk_khz,
+                    max_non_native_refresh_mhz: edid_caps.max_non_native_refresh_mhz,
+                    native_matched_available: edid_caps.native_width > 0
+                        && edid_caps.native_height > 0,
+                })
+        });
+
+    let scaling_card = build_scaling_guidance_card(detected_caps.as_ref(), gs_cmd);
+
     let right_col = column![
         column![
             text("Taxa de Atualizacao")
@@ -287,50 +315,14 @@ pub fn view(app: &NvPanelApp) -> Element<'_, Message> {
             .menu_style(theme::pick_list_menu_style),
         ]
         .spacing(6),
-        container(
-            column![
-                row![
-                    status_badge("Wayland", BadgeTone::Warning),
-                    text("Escala no Wayland")
-                        .font(theme::font_ui_semibold())
-                        .size(theme::TEXT_BODY)
-                        .color(theme::TEXT_PRIMARY),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                text("O driver nvidia-drm 580xx com KWin 6 nao expoe 'scaling mode' (Full/Stretch) nativo para saidas DRM e pode rejeitar modos customizados escalados. Para resolucoes esticadas em jogos, use Gamescope:")
-                    .font(theme::font_ui())
-                    .size(theme::TEXT_LABEL)
-                    .color(theme::TEXT_SECONDARY),
-                container(
-                    text(gs_cmd.clone())
-                        .font(theme::font_mono())
-                        .size(theme::TEXT_MICRO)
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .padding(8)
-                .width(Length::Fill)
-                .style(theme::app_bg_style),
-                button(
-                    text("Copiar comando Gamescope")
-                        .font(theme::font_ui_medium())
-                        .size(theme::TEXT_LABEL),
-                )
-                .padding([5.0, 10.0])
-                .width(Length::Fill)
-                .style(theme::secondary_button_style)
-                .on_press(Message::CopyGamescopeCommand(gs_cmd)),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(theme::inset_surface_style),
-        text(format!("Escala atual do desktop: {}%", output.scale_percent))
-            .font(theme::font_mono())
-            .size(theme::TEXT_MICRO)
-            .color(theme::TEXT_MUTED),
+        scaling_card,
+        text(format!(
+            "Escala atual do desktop: {}%",
+            output.scale_percent
+        ))
+        .font(theme::font_mono())
+        .size(theme::TEXT_MICRO)
+        .color(theme::TEXT_MUTED),
     ]
     .spacing(12)
     .width(Length::Fill);
@@ -413,16 +405,139 @@ pub(crate) fn custom_mode_indices(ordered_modes: &[&DisplayModeInfo]) -> Vec<Opt
         .collect()
 }
 
+fn build_scaling_guidance_card<'a>(
+    caps: Option<&DisplayScalingCapabilities>,
+    gs_cmd: String,
+) -> Element<'a, Message> {
+    let (badge_label, badge_tone, summary_text, detail_line) = match caps {
+        Some(c) if c.kms_scaling_mode_supported => {
+            let modes = if c.kms_scaling_modes.is_empty() {
+                String::from("suportado")
+            } else {
+                c.kms_scaling_modes.join(", ")
+            };
+            (
+                "GPU Scaling (KMS)",
+                BadgeTone::Success,
+                format!(
+                    "O conector expoe a propriedade KMS 'scaling mode' ({modes}). Modos customizados DisplayID podem usar escalonamento via KMS com rollback automatico de 15s."
+                ),
+                format_caps_envelope_line(c),
+            )
+        }
+        Some(c) => (
+            "Display Scaling",
+            BadgeTone::Accent,
+            String::from(
+                "Conector sem propriedade KMS 'scaling mode': modos DisplayID usam o scaler fisico do monitor (rollback automatico obrigatorio de 15s). Se o painel nao travar o sinal fisico, use GPU Scaling via Gamescope:",
+            ),
+            format_caps_envelope_line(c),
+        ),
+        None => (
+            "DisplayID",
+            BadgeTone::Accent,
+            String::from(
+                "Novas resolucoes sao injetadas via DisplayID (nvpanel-daemon) com rollback automatico de 15s. Para GPU Scaling independente do monitor, use Gamescope:",
+            ),
+            String::new(),
+        ),
+    };
+
+    let mut content = column![
+        row![
+            status_badge(badge_label, badge_tone),
+            text("Capacidades de Scaling")
+                .font(theme::font_ui_semibold())
+                .size(theme::TEXT_BODY)
+                .color(theme::TEXT_PRIMARY),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        text(summary_text)
+            .font(theme::font_ui())
+            .size(theme::TEXT_LABEL)
+            .color(theme::TEXT_SECONDARY),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if !detail_line.is_empty() {
+        content = content.push(
+            text(detail_line)
+                .font(theme::font_mono())
+                .size(theme::TEXT_MICRO)
+                .color(theme::TEXT_MUTED),
+        );
+    }
+
+    content = content
+        .push(
+            container(
+                text(gs_cmd.clone())
+                    .font(theme::font_mono())
+                    .size(theme::TEXT_MICRO)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .style(theme::app_bg_style),
+        )
+        .push(
+            button(
+                text("Copiar comando Gamescope")
+                    .font(theme::font_ui_medium())
+                    .size(theme::TEXT_LABEL),
+            )
+            .padding([5.0, 10.0])
+            .width(Length::Fill)
+            .style(theme::secondary_button_style)
+            .on_press(Message::CopyGamescopeCommand(gs_cmd)),
+        );
+
+    container(content)
+        .padding(12)
+        .width(Length::Fill)
+        .style(theme::inset_surface_style)
+        .into()
+}
+
+fn format_caps_envelope_line(c: &DisplayScalingCapabilities) -> String {
+    let mut parts = Vec::new();
+    if c.native_width > 0 && c.native_height > 0 {
+        parts.push(format!(
+            "Nativo: {}x{}@{:.1} Hz (H max {:.1} kHz)",
+            c.native_width,
+            c.native_height,
+            f64::from(c.max_native_refresh_mhz) / 1000.0,
+            f64::from(c.max_native_hfreq_hz) / 1000.0,
+        ));
+    }
+    if c.max_non_native_refresh_mhz > 0 {
+        parts.push(format!(
+            "EDID nao-nativo max: {:.1} Hz",
+            f64::from(c.max_non_native_refresh_mhz) / 1000.0
+        ));
+    }
+    parts.join(" | ")
+}
+
 fn build_cvt_edid_preview<'a>(
     app: &'a NvPanelApp,
     output_name: &str,
     preferred_res: Option<(u32, u32)>,
 ) -> (Element<'a, Message>, bool) {
     match app.custom_mode_form.build_request(output_name) {
-        Ok(req) => match compute_cvt_timing(req.width, req.height, req.refresh_mhz, req.timing) {
+        Ok(req) => match compute_edid_aware_timing_preview(
+            app.selected_edid_bytes.as_deref(),
+            req.width,
+            req.height,
+            req.refresh_mhz,
+            req.timing,
+        ) {
             Ok(preview) => {
                 let mut lines = column![text(format!(
-                    "CVT: {}x{} total | pclk {:.2} MHz | H {:.1} kHz | V {:.3} Hz",
+                    "Timing ({}): {}x{} total | pclk {:.2} MHz | H {:.1} kHz | V {:.3} Hz",
+                    req.timing.as_config_str(),
                     preview.h_total,
                     preview.v_total,
                     preview.pixel_clock_khz as f64 / 1000.0,
@@ -482,8 +597,17 @@ fn build_cvt_edid_preview<'a>(
                 if edid_ok {
                     if let Some((nat_w, nat_h)) = preferred_res {
                         if req.width != nat_w || req.height != nat_h {
+                            let kms_gpu = app
+                                .scaling_capabilities
+                                .get(output_name)
+                                .is_some_and(|c| c.kms_scaling_mode_supported);
+                            let note = if kms_gpu {
+                                "Nota: o conector suporta GPU Scaling via KMS; ao aplicar, o rollback automatico de 15s permanece ativo ate confirmacao."
+                            } else {
+                                "Nota Display Scaling: o sinal vai direto ao scaler fisico do monitor (rollback automatico de 15s). Prefira Native-Matched ou use Gamescope se o painel nao sincronizar."
+                            };
                             lines = lines.push(
-                                text("Nota Wayland: mesmo dentro do EDID, KWin 6 + nvidia-drm 580xx pode rejeitar resolucoes customizadas fora da nativa ao aplicar; nesse caso, use Gamescope ao lado.")
+                                text(note)
                                     .font(theme::font_ui())
                                     .size(theme::TEXT_MICRO)
                                     .color(theme::TEXT_MUTED),

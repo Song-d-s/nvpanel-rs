@@ -221,6 +221,8 @@ EOF\n\
         Command::new(&cli_bin)
             .args(args)
             .env("DBUS_SESSION_BUS_ADDRESS", session_bus.address())
+            // Isola tambem o System D-Bus para evitar vazamento ao nvpanel-daemon do host.
+            .env("DBUS_SYSTEM_BUS_ADDRESS", session_bus.address())
             .output()
             .expect("falha ao executar nvpanel-cli")
     };

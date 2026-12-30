@@ -10,6 +10,7 @@ use zbus::{Connection, Variant};
 pub const ACTION_APPLY_PROFILE: &str = "org.nvpanel.daemon.apply-profile";
 pub const ACTION_MANAGE_PROFILES: &str = "org.nvpanel.daemon.manage-profiles";
 pub const ACTION_ACQUIRE_LEASE: &str = "org.nvpanel.daemon.acquire-lease";
+pub const ACTION_MANAGE_DISPLAY: &str = "org.nvpanel.daemon.manage-display";
 
 const POLKIT_FLAG_ALLOW_USER_INTERACTION: u32 = 0x1;
 

@@ -67,9 +67,10 @@ fn print_usage() {
     println!("  nvpanel-cli display list");
     println!("  nvpanel-cli display diagnostics");
     println!("  nvpanel-cli display pending");
-    println!("  nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz|refresh_hz> [--timing reduced|full]");
-    println!("  nvpanel-cli display add-mode <output> <W>x<H>@<refresh> [--timing reduced|full]");
+    println!("  nvpanel-cli display add-mode <output> <width> <height> <refresh_mhz|refresh_hz> [--timing native|cvt-rb2|reduced|full]");
+    println!("  nvpanel-cli display add-mode <output> <W>x<H>@<refresh> [--timing native|cvt-rb2|reduced|full]");
     println!("  nvpanel-cli display remove-mode <output> <index>");
+    println!("  nvpanel-cli display reset-edid <output>");
     println!("  nvpanel-cli display apply-mode <output> <mode_id|WxH@Hz>");
     println!("  nvpanel-cli display confirm <token>");
     println!("  nvpanel-cli display revert");
@@ -80,7 +81,9 @@ fn print_usage() {
     );
     println!("  nvpanel-cli display calibrate <output> [--target sdr|hdr] [--brightness <F>] [--contrast <F>] [--gamma <F>] [--gamma-r <F>] [--gamma-g <F>] [--gamma-b <F>] [--reset]");
     println!("  nvpanel-cli display reapply-color");
-    println!("  nvpanel-cli cvt <width> <height> <refresh_hz> [--timing reduced|full]");
+    println!(
+        "  nvpanel-cli cvt <width> <height> <refresh_hz> [--timing native|cvt-rb2|reduced|full]"
+    );
     println!("  nvpanel-cli recovery-guide");
 }
 

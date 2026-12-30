@@ -8,8 +8,8 @@
 
 use nvpanel_core::{
     ColorCalibration, ColorProfileTarget, ColorRangeKind, ColorSpaceKind, CustomModeRequest,
-    DisplayOutputInfo, GpuProfile, GpuTelemetry, KdeDiagnostics, LeaseInfo, PendingDisplayChange,
-    SystemDiagnostics, VfPoint,
+    DisplayOutputInfo, DisplayScalingCapabilities, GpuProfile, GpuTelemetry, KdeDiagnostics,
+    LeaseInfo, PendingDisplayChange, SystemDiagnostics, VfPoint,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -43,6 +43,11 @@ pub trait DaemonE2e {
     fn get_boot_profile(&self) -> zbus::Result<GpuProfile>;
     fn list_leases(&self) -> zbus::Result<Vec<LeaseInfo>>;
     fn get_recent_logs(&self) -> zbus::Result<Vec<(u64, String, String)>>;
+    fn list_edid_custom_modes(&self, output_name: &str) -> zbus::Result<Vec<CustomModeRequest>>;
+    fn get_display_scaling_capabilities(
+        &self,
+        output_name: &str,
+    ) -> zbus::Result<DisplayScalingCapabilities>;
 
     fn apply_profile(&self, profile: &GpuProfile) -> zbus::Result<()>;
     fn apply_vf_curve(&self, point_offsets_khz: BTreeMap<u8, i32>) -> zbus::Result<()>;
@@ -53,6 +58,9 @@ pub trait DaemonE2e {
     fn set_boot_profile(&self, profile: &GpuProfile) -> zbus::Result<()>;
     fn acquire_lease(&self, profile_name: &str, pid: u32) -> zbus::Result<LeaseInfo>;
     fn release_lease(&self, lease_id: &str) -> zbus::Result<()>;
+    fn add_edid_custom_mode(&self, req: &CustomModeRequest) -> zbus::Result<()>;
+    fn remove_edid_custom_mode(&self, output_name: &str, mode_index: u32) -> zbus::Result<()>;
+    fn reset_edid_override(&self, output_name: &str) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(

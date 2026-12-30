@@ -7,6 +7,7 @@ use nvpanel_daemon::dbus_service::{
     spawn_login1_resume_watcher_with_address, spawn_name_owner_watcher_with_shutdown,
     DaemonService, DaemonState, DaemonStateConfig,
 };
+use nvpanel_daemon::edid_override::{EdidOverrideConfig, EdidOverrideManager};
 use nvpanel_daemon::hw::backend::GpuBackend;
 use nvpanel_daemon::hw::nvml::{RealGpuBackend, STOCK_TEMP_LIMIT_MAX_C, STOCK_TEMP_LIMIT_MIN_C};
 use nvpanel_daemon::hw::worker::HardwareWorkerHandle;
@@ -457,17 +458,31 @@ async fn run_daemon() -> Result<()> {
     };
     let polkit = Arc::new(RealPolkitAuthorizer::new(connection.clone()));
 
-    let state = Arc::new(DaemonState::new(DaemonStateConfig {
-        worker: worker.clone(),
-        base_profile: initial_base_profile,
-        profiles,
-        watchdog: watchdog_cfg,
-        polkit,
-        runtime,
-        safe_mode_active,
-        safe_mode_reason,
-        vf_clock_divisor,
-    }));
+    let edid_override = Arc::new(EdidOverrideManager::new(EdidOverrideConfig::default()));
+    if !safe_mode_active && !using_fake_test_backend() {
+        let edid_startup = Arc::clone(&edid_override);
+        if let Err(err) = runtime
+            .spawn_blocking(move || edid_startup.reapply_persisted_on_startup())
+            .await
+        {
+            warn!("falha ao reaplicar modos customizados EDID no startup: {err}");
+        }
+    }
+
+    let state = Arc::new(
+        DaemonState::new(DaemonStateConfig {
+            worker: worker.clone(),
+            base_profile: initial_base_profile,
+            profiles,
+            watchdog: watchdog_cfg,
+            polkit,
+            runtime,
+            safe_mode_active,
+            safe_mode_reason,
+            vf_clock_divisor,
+        })
+        .with_edid_override(edid_override),
+    );
 
     if boot_lock_active {
         state.schedule_boot_lock_release();
